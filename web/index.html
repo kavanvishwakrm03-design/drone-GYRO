@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drone GyroCheck AI - Intelligent IMU Diagnostics</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">GC</div>
+      <div>
+        <h1>Drone GyroCheck AI</h1>
+        <p class="subtitle">Intelligent IMU Diagnostics &amp; Vibration Monitoring System</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="pill pill-safety" id="safetyBadge">READ-ONLY: Motors &amp; Arming Disabled</span>
+      <span class="pill pill-rig" id="rigBadge" title="MotorizedRigInterface stub">Motorized Rig: Stub Only</span>
+      <button class="btn btn-ghost btn-sm" id="btnNavHome">Home</button>
+      <button class="btn btn-ghost btn-sm" id="btnOpenSetup">Drone Setup</button>
+    </div>
+  </header>
+
+  <div class="disclaimer-strip">
+    <strong>Diagnostic Aid Notice:</strong> This tool is a diagnostic and maintenance decision-support aid only and does <strong>not</strong> constitute an airworthiness certificate.
+  </div>
+
+  <!-- Global Disconnect Red Alert -->
+  <div id="disconnectBanner" class="alert-banner alert-danger hidden">
+    <span id="disconnectText">DISCONNECT WARNING: Telemetry stream interrupted!</span>
+  </div>
+
+  <!-- Global Firmware Mismatch / Blocked Alert -->
+  <div id="mismatchBanner" class="alert-banner alert-danger hidden">
+    <span id="mismatchText">Firmware mismatch detected. Testing blocked.</span>
+  </div>
+
+  <main class="container">
+    <!-- HOME VIEW -->
+    <section id="viewHome" class="view active">
+      <div class="home-hero">
+        <h2>Select Diagnostic Workflow</h2>
+        <p>Run real-time 3D IMU &amp; sensor verification on hardware or simulator, or perform deep spectral &amp; AI vibration analysis on flight CSV logs.</p>
+      </div>
+      <div class="home-grid">
+        <button class="home-card" id="cardLiveTest" data-nav="live">
+          <div class="card-icon">🛸</div>
+          <h3>Live Test</h3>
+          <p>Connect to ArduPilot, PX4, Betaflight, or Custom ESP32 over USB/Wi-Fi. Real-time 3D drone, still/level calibration, guided tilt checks, and angle hold tests.</p>
+          <span class="card-cta">Open Live Test →</span>
+        </button>
+
+        <button class="home-card" id="cardUploadCsv" data-nav="csv">
+          <div class="card-icon">📊</div>
+          <h3>Upload CSV</h3>
+          <p>Analyze <code>time_s, gx, gy, gz, ax, ay, az</code> telemetry with filtering, FFT/PSD/spectrogram, rotor 1X &amp; BPF markers, Isolation Forest, and PDF reports.</p>
+          <span class="card-cta">Open CSV Analysis →</span>
+        </button>
+
+        <button class="home-card" id="cardSimulator" data-nav="simulator">
+          <div class="card-icon">🧪</div>
+          <h3>Simulator</h3>
+          <p>Test the full live 3D diagnostic workflow without hardware. Inject wrong-direction, frozen, drift, noise, firmware mismatch, or disconnect faults.</p>
+          <span class="card-cta">Launch Simulator →</span>
+        </button>
+      </div>
+
+      <div class="panel setup-summary-bar">
+        <div>
+          <strong>Saved Drone Profile:</strong>
+          <span id="homeSetupSummary">Loading...</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btnHomeChangeSetup">Configure Drone Setup</button>
+      </div>
+    </section>
+
+    <!-- LIVE TEST / SIMULATOR VIEW -->
+    <section id="viewLive" class="view">
+      <div class="section-header">
+        <div>
+          <h2 id="liveViewTitle">Live IMU Test</h2>
+          <p id="liveConnectionStatus" class="muted">Disconnected</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnLiveConnect">Connect</button>
+          <button class="btn btn-secondary hidden" id="btnLiveDisconnect">Disconnect</button>
+          <button class="btn btn-accent" id="btnDownloadLivePdf">Download PDF Report</button>
+        </div>
+      </div>
+
+      <!-- Simulator Fault & Motion Injection Controls -->
+      <div id="simControlsPanel" class="panel sim-panel hidden">
+        <div class="panel-title-row">
+          <h3>Simulator Controls &amp; Fault Injection</h3>
+          <span class="muted">Simulates live 50 Hz FRD telemetry</span>
+        </div>
+        <div class="sim-controls-grid">
+          <div>
+            <label>Simulated Motion</label>
+            <select id="simMotionSelect">
+              <option value="still">Still &amp; Level</option>
+              <option value="guided_front">Tilt Front (Nose Down)</option>
+              <option value="guided_back">Tilt Back (Nose Up)</option>
+              <option value="guided_left">Tilt Left (Left Wing Down)</option>
+              <option value="guided_right">Tilt Right (Right Wing Down)</option>
+              <option value="guided_cw">Yaw Clockwise</option>
+              <option value="guided_ccw">Yaw Anticlockwise</option>
+              <option value="manual_pose">Manual Pose Target</option>
+            </select>
+          </div>
+          <div>
+            <label>Inject Sensor Fault</label>
+            <select id="simFaultSelect">
+              <option value="none">None (Healthy IMU)</option>
+              <option value="wrong_direction">Wrong Direction (Inverted)</option>
+              <option value="no_response">No Response (Dead)</option>
+              <option value="frozen">Frozen Output</option>
+              <option value="drift">Gyro Drift</option>
+              <option value="noise">High Broadband Noise</option>
+              <option value="disconnect">Simulate Disconnect</option>
+            </select>
+          </div>
+          <div>
+            <label>Manual Roll / Pitch / Yaw (deg)</label>
+            <div class="triple-inputs">
+              <input type="number" id="simPoseRoll" value="0" step="5" min="-60" max="60" title="Roll deg" />
+              <input type="number" id="simPosePitch" value="0" step="5" min="-60" max="60" title="Pitch deg" />
+              <input type="number" id="simPoseYaw" value="0" step="10" min="-180" max="180" title="Yaw deg" />
+            </div>
+          </div>
+          <div>
+            <label>Firmware Mismatch Test</label>
+            <select id="simFwOverride">
+              <option value="">Match Selected Firmware</option>
+              <option value="ardupilot">Pretend Target is ArduPilot</option>
+              <option value="px4">Pretend Target is PX4</option>
+              <option value="betaflight">Pretend Target is Betaflight</option>
+              <option value="custom_esp32">Pretend Target is Custom ESP32</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="live-grid">
+        <!-- Left Column: 3D Drone & Live Readouts -->
+        <div class="panel">
+          <div class="panel-title-row">
+            <h3>3D Drone Attitude &amp; Live Sensors</h3>
+            <span class="badge badge-grey" id="wsLiveIndicator">Stream Idle</span>
+          </div>
+          <canvas id="drone3dCanvas" width="520" height="300" class="drone-canvas"></canvas>
+
+          <div class="readout-grid">
+            <div class="readout-card">
+              <span class="lbl">Roll</span>
+              <strong id="valRoll">0.0°</strong>
+            </div>
+            <div class="readout-card">
+              <span class="lbl">Pitch</span>
+              <strong id="valPitch">0.0°</strong>
+            </div>
+            <div class="readout-card">
+              <span class="lbl">Yaw</span>
+              <strong id="valYaw">0.0°</strong>
+            </div>
+            <div class="readout-card">
+              <span class="lbl">Gyro (gx, gy, gz) deg/s</span>
+              <strong id="valGyro">0.0, 0.0, 0.0</strong>
+            </div>
+            <div class="readout-card">
+              <span class="lbl">Accel (ax, ay, az) m/s²</span>
+              <strong id="valAccel">0.00, 0.00, -9.81</strong>
+            </div>
+          </div>
+
+          <canvas id="liveSparkCanvas" width="520" height="170" class="spark-canvas"></canvas>
+        </div>
+
+        <!-- Right Column: Calibration, Guided Tilt, Angle Test -->
+        <div class="live-tests-col">
+          <!-- Calibration -->
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>1. Calibrate Still &amp; Level</h3>
+              <button class="btn btn-primary btn-sm" id="btnCalibrate">Calibrate Still &amp; Level</button>
+            </div>
+            <div class="sensor-pair">
+              <div class="sensor-box" id="calGyroBox">
+                <div class="sensor-head"><span>Gyroscope</span><span class="badge badge-grey" id="calGyroBadge">Pending</span></div>
+                <p id="calGyroMsg" class="muted">Keep drone still and press Calibrate.</p>
+              </div>
+              <div class="sensor-box" id="calAccelBox">
+                <div class="sensor-head"><span>Accelerometer</span><span class="badge badge-grey" id="calAccelBadge">Pending</span></div>
+                <p id="calAccelMsg" class="muted">Keep drone flat and level on surface.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Guided Tilt -->
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>2. Guided Tilt Check</h3>
+              <label class="inline-check">
+                <input type="checkbox" id="chkVoicePrompts" />
+                Voice Prompts
+              </label>
+            </div>
+
+            <div class="guided-prompt-box">
+              <div id="guidedArrowSvg" class="arrow-box"></div>
+              <div class="guided-info">
+                <strong id="guidedStepLabel">Select a tilt step below</strong>
+                <p id="guidedStepHint" class="muted">Tilt smoothly for ~2 seconds then evaluate.</p>
+              </div>
+              <div class="btn-col">
+                <button class="btn btn-primary btn-sm" id="btnStartTiltStep">Start Step</button>
+                <button class="btn btn-secondary btn-sm" id="btnEvalTiltStep" disabled>Evaluate Step</button>
+              </div>
+            </div>
+
+            <div class="tilt-directions">
+              <button class="dir-btn active" data-dir="front">↑ Front</button>
+              <button class="dir-btn" data-dir="back">↓ Back</button>
+              <button class="dir-btn" data-dir="left">← Left</button>
+              <button class="dir-btn" data-dir="right">→ Right</button>
+              <button class="dir-btn" data-dir="cw">↻ Clockwise</button>
+              <button class="dir-btn" data-dir="ccw">↺ Anticlockwise</button>
+            </div>
+
+            <div class="sensor-pair">
+              <div class="sensor-box">
+                <div class="sensor-head"><span>Gyro Result</span><span class="badge badge-grey" id="tiltGyroBadge">Idle</span></div>
+                <p id="tiltGyroMsg" class="muted">Run a guided tilt step.</p>
+              </div>
+              <div class="sensor-box">
+                <div class="sensor-head"><span>Accel Result</span><span class="badge badge-grey" id="tiltAccelBadge">Idle</span></div>
+                <p id="tiltAccelMsg" class="muted">Run a guided tilt step.</p>
+              </div>
+            </div>
+            <div id="tiltSummaryGrid" class="tilt-summary-grid"></div>
+          </div>
+
+          <!-- Angle Test -->
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>3. Angle Hold Verification Test</h3>
+              <span class="muted">Yaw is relative to test start</span>
+            </div>
+            <div class="angle-form">
+              <div>
+                <label>Axis</label>
+                <select id="angleAxis">
+                  <option value="roll">Roll</option>
+                  <option value="pitch">Pitch</option>
+                  <option value="yaw">Yaw (Relative)</option>
+                </select>
+              </div>
+              <div>
+                <label>Target Angle (°)</label>
+                <input type="number" id="angleTarget" value="25" min="-180" max="180" step="1" />
+              </div>
+              <div>
+                <label>Tolerance (±°)</label>
+                <input type="number" id="angleTolerance" value="3.0" min="0.5" max="20" step="0.5" />
+              </div>
+              <div class="angle-btns">
+                <button class="btn btn-primary btn-sm" id="btnStartAngleTest">Start 2s Hold Test</button>
+                <button class="btn btn-secondary btn-sm" id="btnFinishAngleTest" disabled>Finish / Check</button>
+              </div>
+            </div>
+
+            <div class="hold-bar-wrap">
+              <div class="hold-bar-label">
+                <span id="angleHoldStatus">Ready (hold target within tolerance for 2.0s)</span>
+                <span id="angleMeasuredLive">Gyro: --° | Accel: --°</span>
+              </div>
+              <div class="progress-track">
+                <div id="angleHoldBar" class="progress-fill" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div class="sensor-pair">
+              <div class="sensor-box">
+                <div class="sensor-head"><span>Gyro Angle Verdict</span><span class="badge badge-grey" id="angleGyroBadge">Idle</span></div>
+                <p id="angleGyroMsg" class="muted">Start angle test.</p>
+              </div>
+              <div class="sensor-box">
+                <div class="sensor-head"><span>Accel Angle Verdict</span><span class="badge badge-grey" id="angleAccelBadge">Idle</span></div>
+                <p id="angleAccelMsg" class="muted">Start angle test.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CSV ANALYSIS VIEW -->
+    <section id="viewCsv" class="view">
+      <div class="section-header">
+        <div>
+          <h2>CSV Vibration &amp; IMU Diagnostics</h2>
+          <p class="muted">Columns: <code>time_s, gx, gy, gz</code> (deg/s), <code>ax, ay, az</code> (m/s²)</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-accent hidden" id="btnDownloadCsvPdf">Download PDF Report</button>
+          <button class="btn btn-secondary" id="btnToggleThresholds">Edit Thresholds</button>
+        </div>
+      </div>
+
+      <div class="panel csv-controls-panel">
+        <div class="csv-input-grid">
+          <div>
+            <label>Upload Telemetry CSV</label>
+            <input type="file" id="csvFileInput" accept=".csv" />
+          </div>
+          <div>
+            <label>Or Select Labelled Sample</label>
+            <select id="csvSampleSelect">
+              <option value="healthy">Healthy (Nominal Hover)</option>
+              <option value="propeller_imbalance">Propeller Imbalance</option>
+              <option value="loose_imu_mounting">Loose IMU Mounting</option>
+              <option value="motor_bearing_fault">Motor Bearing Fault</option>
+              <option value="sensor_bias_noise">Sensor Bias / Noise</option>
+              <option value="hand_tilt">Hand-Tilt (No Motor Spin)</option>
+            </select>
+          </div>
+          <div>
+            <label>Sample Logging Rate</label>
+            <select id="csvSampleFs">
+              <option value="1000">1000 Hz (Standard)</option>
+              <option value="150">150 Hz (Low-Rate / Nyquist Demo)</option>
+            </select>
+          </div>
+          <div>
+            <label>Motor RPM (Optional)</label>
+            <input type="number" id="csvRpm" value="6000" min="0" step="100" placeholder="0 = unknown" />
+          </div>
+          <div>
+            <label>Blade Count (Optional)</label>
+            <input type="number" id="csvBlades" value="3" min="0" max="12" step="1" placeholder="0 = unknown" />
+          </div>
+          <div class="csv-run-col">
+            <button class="btn btn-primary" id="btnAnalyzeCsv">Analyze CSV</button>
+            <button class="btn btn-secondary btn-sm" id="btnAnalyzeSample">Run Sample</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Editable thresholds panel -->
+      <div id="thresholdsEditorPanel" class="panel hidden">
+        <div class="panel-title-row">
+          <h3>Editable Thresholds (<code>config/thresholds.yaml</code>)</h3>
+          <button class="btn btn-primary btn-sm" id="btnSaveThresholds">Save Thresholds</button>
+        </div>
+        <textarea id="thresholdsYamlText" class="yaml-editor"></textarea>
+        <p id="thresholdsSaveStatus" class="muted"></p>
+      </div>
+
+      <!-- CSV Results Container -->
+      <div id="csvResultsArea" class="hidden">
+        <div id="csvVerdictBox" class="verdict-card">
+          <div class="verdict-meta" id="csvVerdictMeta">VERDICT</div>
+          <div class="verdict-title" id="csvVerdictTitle">Normal</div>
+          <div class="verdict-rationale" id="csvVerdictRationale"></div>
+        </div>
+
+        <div id="csvHandTiltBanner" class="alert-banner alert-warn hidden"></div>
+        <div id="csvWarningsBox" class="warnings-list hidden"></div>
+
+        <div class="kpi-strip">
+          <div class="kpi"><span class="lbl">Confidence</span><strong id="kpiConf">--</strong></div>
+          <div class="kpi"><span class="lbl">Sampling / Nyquist</span><strong id="kpiFs">--</strong></div>
+          <div class="kpi"><span class="lbl">Data Quality</span><strong id="kpiQual">--</strong></div>
+          <div class="kpi"><span class="lbl">Combined / Rules / AI</span><strong id="kpiScores">--</strong></div>
+          <div class="kpi"><span class="lbl">Rotor 1X / BPF</span><strong id="kpiMech">--</strong></div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <h3>Likely Causes</h3>
+            <div id="csvCausesList"></div>
+          </div>
+          <div class="panel">
+            <h3>Recommended Checks &amp; Next Steps</h3>
+            <ol id="csvChecksList" class="checks-list"></ol>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="tabs-bar">
+            <button class="tab-btn active" data-tab="spectrum">FFT / PSD &amp; Mechanical Markers</button>
+            <button class="tab-btn" data-tab="time">Time Series (Conditioned / Raw)</button>
+            <button class="tab-btn" data-tab="spec">Spectrogram &amp; Per-Axis Metrics</button>
+            <button class="tab-btn" data-tab="ai">Isolation Forest &amp; Feature Drivers</button>
+          </div>
+
+          <div id="tabSpectrum" class="tab-pane active">
+            <div class="plot-toolbar">
+              <label><input type="radio" name="specMode" value="psd" checked /> Welch PSD</label>
+              <label><input type="radio" name="specMode" value="fft" /> FFT Amplitude</label>
+              <label><input type="checkbox" id="chkLogScale" checked /> Log Y-Axis</label>
+            </div>
+            <canvas id="csvSpectrumCanvas" width="960" height="380" class="chart-canvas"></canvas>
+          </div>
+
+          <div id="tabTime" class="tab-pane">
+            <div class="plot-toolbar">
+              <label><input type="checkbox" id="chkCsvShowRaw" /> Show Raw Unfiltered Signals</label>
+              <span id="csvBiasSummary" class="muted"></span>
+            </div>
+            <canvas id="csvTimeCanvas" width="960" height="380" class="chart-canvas"></canvas>
+          </div>
+
+          <div id="tabSpec" class="tab-pane">
+            <div class="plot-toolbar">
+              <label>Axis:
+                <select id="csvSpecAxis">
+                  <option value="ax">ax</option>
+                  <option value="ay">ay</option>
+                  <option value="az">az</option>
+                  <option value="gx" selected>gx</option>
+                  <option value="gy">gy</option>
+                  <option value="gz">gz</option>
+                </select>
+              </label>
+            </div>
+            <canvas id="csvSpecCanvas" width="960" height="320" class="chart-canvas"></canvas>
+            <h4>Per-Axis Metrics</h4>
+            <div class="table-wrap">
+              <table id="csvAxesTable"></table>
+            </div>
+          </div>
+
+          <div id="tabAi" class="tab-pane">
+            <canvas id="csvAiCanvas" width="960" height="240" class="chart-canvas"></canvas>
+            <div class="two-col">
+              <div>
+                <h4>AI Feature Attribution (What Caused Each Flag)</h4>
+                <div class="table-wrap"><table id="csvAttrTable"></table></div>
+              </div>
+              <div>
+                <h4>Triggered Engineering Rules</h4>
+                <div class="table-wrap"><table id="csvRulesTable"></table></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- DRONE SETUP MODAL -->
+  <div id="setupModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-title-row">
+        <h2>Drone Setup &amp; Hardware Protocol</h2>
+        <button class="btn btn-ghost btn-sm" id="btnCloseSetup">✕</button>
+      </div>
+
+      <div class="setup-form-grid">
+        <div>
+          <label>Drone Name (Used in PDF Filename)</label>
+          <input type="text" id="setupDroneName" value="MyQuad-01" />
+        </div>
+        <div>
+          <label>Firmware</label>
+          <select id="setupFirmware">
+            <option value="ardupilot">ArduPilot (MAVLink)</option>
+            <option value="px4">PX4 (MAVLink)</option>
+            <option value="betaflight">Betaflight (MSP)</option>
+            <option value="custom_esp32">Custom ESP32</option>
+          </select>
+        </div>
+        <div>
+          <label>Board</label>
+          <select id="setupBoard">
+            <option value="stm32">STM32</option>
+            <option value="esp32">ESP32</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div>
+          <label>Connection</label>
+          <select id="setupConnection">
+            <option value="usb">USB Serial</option>
+            <option value="wifi">Wi-Fi (Custom ESP32 only)</option>
+          </select>
+        </div>
+
+        <div id="setupUsbBlock" class="full-span">
+          <div class="usb-row">
+            <div style="flex:1">
+              <label>Auto-Detected USB Port</label>
+              <select id="setupPortSelect"></select>
+            </div>
+            <div style="flex:1">
+              <label>Manual Port Backup (e.g. COM3 / /dev/ttyUSB0)</label>
+              <input type="text" id="setupPortManual" placeholder="Enter port if not listed" />
+            </div>
+            <div style="width:120px">
+              <label>Baudrate</label>
+              <input type="number" id="setupBaudrate" value="115200" />
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btnRefreshPorts" style="align-self:end">Refresh</button>
+          </div>
+        </div>
+
+        <div id="setupWifiBlock" class="full-span hidden">
+          <div class="usb-row">
+            <div style="flex:1">
+              <label>ESP32 Wi-Fi IP / Host</label>
+              <input type="text" id="setupWifiHost" value="192.168.4.1" />
+            </div>
+            <div style="width:140px">
+              <label>TCP Port</label>
+              <input type="number" id="setupWifiPort" value="8765" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="setupValidationMsg" class="alert-banner alert-danger hidden"></div>
+
+      <!-- ESP32 Sketch & Wiring Drawer -->
+      <div id="esp32DocsBox" class="esp32-box hidden">
+        <div class="panel-title-row">
+          <h4>Custom ESP32 + MPU6050 Wiring &amp; Arduino Sketch</h4>
+          <button class="btn btn-secondary btn-sm" id="btnCopySketch">Copy Sketch</button>
+        </div>
+        <pre id="esp32WiringText" class="code-box small"></pre>
+        <pre id="esp32SketchText" class="code-box"></pre>
+      </div>
+
+      <div class="modal-footer">
+        <span class="muted">Selection is remembered automatically.</span>
+        <button class="btn btn-primary" id="btnSaveSetup">Save Drone Setup</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/drone3d.js"></script>
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

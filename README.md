@@ -2,46 +2,42 @@
 
 **Intelligent IMU Diagnostics and Vibration Monitoring System**
 
-Drone GyroCheck AI runs locally at **http://localhost:8501** using **Python, FastAPI, WebSockets, and a custom web interface** (with 3D drone orientation rendering, live telemetry charts, guided sensor tests, CSV vibration/AI diagnostics, and PDF reporting).
+Drone GyroCheck AI runs both **online on Vercel** (Python FastAPI + Web Serial API + browser 3D simulator & history) and **locally at http://localhost:8501** (including local USB serial & ESP32 Wi-Fi modes).
 
 > **Disclaimer:** This tool and all generated PDF reports are diagnostic and maintenance decision-support aids only and do **not** constitute an airworthiness certificate.
 
+## Architecture: Vercel Cloud vs. Local Mode
+
+| Capability | Vercel Online Deployment | Local Mode (`python app.py`) |
+|---|---|---|
+| **USB Hardware Live Test** (`Betaflight MSP`, `ArduPilot MAVLink`, `PX4 MAVLink`, `Custom ESP32 USB`) | **Browser Web Serial API** (`web/webserial.js`, Chrome/Edge HTTPS) — strictly read-only | Browser Web Serial API **or** Local Python `pyserial`/`pymavlink` WebSocket |
+| **3D Simulator & Live Checks** | Browser-side 50 Hz FRD kinematics (`web/live_engine.js`) — stateless | Browser Simulator or Local WebSocket Simulator |
+| **CSV Analysis & PDF Reports** | Stateless FastAPI endpoints (`/api/csv/analyze`, `/api/csv/report/pdf`, `/api/live/report/pdf`) | Stateless FastAPI endpoints |
+| **Custom ESP32 Wi-Fi Mode** | **Disabled online** *(see below)* | Supported via local TCP socket -> `/ws/live` |
+| **History & Setup Persistence** | Browser `localStorage` (`gyrocheck_history_v1`, `gyrocheck_setup`) — zero server disk writes | Browser `localStorage` (plus optional local `config/thresholds.yaml` save) |
+
+### Why ESP32 Wi-Fi Mode is Disabled Online
+On an online HTTPS Vercel deployment, browsers block mixed-content / raw TCP or unencrypted `ws://` connections to private LAN IPs (`192.168.x.x`), and Vercel serverless functions running in the cloud cannot open sockets to a local device on your Wi-Fi network. Online users can still connect Custom ESP32 over **USB via Web Serial**, or run `python app.py` locally for **ESP32 Wi-Fi** streaming.
+
 ## Home Workflows
 
-1. **Live Test** — Connect to real hardware over USB Serial or Wi-Fi (Custom ESP32):
-   - **ArduPilot (MAVLink)** on STM32 / Other (`USB`)
-   - **PX4 (MAVLink)** on STM32 / Other (`USB`)
-   - **Betaflight (MSP)** on STM32 / Other (`USB`)
-   - **Custom ESP32 (MPU6050)** on ESP32 (`USB` or `Wi-Fi`)
-   - Invalid firmware/board/connection combinations are blocked, detected firmware mismatches block testing, and your Drone Setup choice is persisted across sessions.
-2. **Upload CSV** — Analyze `time_s, gx, gy, gz` (deg/s), `ax, ay, az` (m/s²) telemetry:
-   - Column, unit, gap, jitter, and sampling-rate validation.
-   - Gravity and bias removal without hiding fault bands; per-axis RMS, peak, crest factor, kurtosis, FFT, PSD, and spectrogram.
-   - Optional Motor RPM and Blade Count for `1X` (`RPM/60`) and `BPF` markers + Nyquist resolution warnings.
-   - Editable `config/thresholds.yaml` + `scikit-learn` Isolation Forest with feature attribution.
-   - Hand-tilt protection: detects manual tilting without motor spin and withholds vibration fault diagnoses.
-   - Verdicts: **Normal**, **Abnormal**, or **Requires inspection**.
-3. **Simulator** — Run the full live 3D drone test suite without physical hardware, including fault injection (`Wrong Direction`, `No Response`, `Frozen`, `Gyro Drift`, `Broadband Noise`, `Disconnect`, and `Firmware Mismatch`).
-
-## Live Test Verification & Safety
-
-- **3D Drone & Live Traces**: Real-time FRD attitude (`roll, pitch, yaw`) + `gx, gy, gz` and `ax, ay, az`.
-- **Calibrate Still & Level**: Separate gyro bias/noise/drift and accelerometer gravity/level checks.
-- **Guided Tilt**: Front, Back, Left, Right, Clockwise, and Anticlockwise with directional arrows and optional browser voice prompts.
-- **Angle Test**: Configurable target angle & axis with editable `±3°` tolerance and `2s` hold requirement (yaw is measured relative to test start).
-- **Separate Results**: Independent `Green` (Pass), `Red` (Wrong direction / No response / Frozen / Drift / Noise), and `Grey` (Unclear / Retry) indicators for **Gyroscope** and **Accelerometer**.
-- **Disconnect Detection**: Red warning banner triggers automatically if telemetry packets stop arriving.
-- **Read-Only Safety**: Adapters never arm or drive motors. A reserved `MotorizedRigInterface` stub exists in `gyrocheck/adapters/base.py` without any motor actuator implementation.
+1. **Live Test**:
+   - Read-only **Web Serial API** support for **Betaflight (MSP v1)**, **ArduPilot (MAVLink)**, **PX4 (MAVLink)**, and **Custom ESP32 (MPU6050 USB)**.
+   - Valid firmware/board/connection enforcement, firmware mismatch blocking, 3D drone orientation, still/level calibration, 6-direction guided tilt (with arrows & optional voice prompts), `±3°` 2-second angle hold test (relative yaw), separate Gyro/Accelerometer `Green`/`Red`/`Grey` diagnostics, and red disconnect alerts.
+2. **Upload CSV**:
+   - FastAPI spectral & ML analysis (`time_s, gx, gy, gz` in deg/s, `ax, ay, az` in m/s²): validation, gravity/bias conditioning, RMS/peak/crest/kurtosis, FFT, Welch PSD, spectrogram, rotor `1X`/`BPF` markers + Nyquist warnings, editable thresholds, Isolation Forest feature attribution, hand-tilt false-alarm protection, and PDF export saved by drone name and date.
+3. **Simulator**:
+   - Full 50 Hz 3D live diagnostic testing without hardware, including fault injection (`Wrong Direction`, `No Response`, `Frozen`, `Gyro Drift`, `Broadband Noise`, `Disconnect`, and `Firmware Mismatch`).
 
 ## Verified Official Protocol Scaling & Axes
 
-All adapters normalize into a single canonical aerospace **FRD (Forward, Right, Down)** frame (`gx, gy, gz` in `deg/s`; `ax, ay, az` in `m/s²` where resting level reads `(0, 0, -9.80665)`; `+roll` right down, `+pitch` nose up, `+yaw` clockwise):
+All adapters (Python and browser Web Serial JS) normalize to canonical aerospace **FRD (Forward, Right, Down)** (`gx, gy, gz` in `deg/s`; `ax, ay, az` in `m/s²` where resting upright reads `(0, 0, -9.80665)`; `+roll` right down, `+pitch` nose up, `+yaw` clockwise):
 
-- **MAVLink (ArduPilot / PX4)**: `SCALED_IMU` (`mG` -> `m/s²`, `mrad/s` -> `deg/s`), `HIGHRES_IMU` (`m/s²`, `rad/s` -> `deg/s`), `ATTITUDE` (`rad` -> `deg`). Natively FRD.
-- **Betaflight (MSP v1)**: `MSP_RAW_IMU` (`512 LSB/g`, upright `accZ = +512` negated to `-9.80665`; `gyroRateDps(1)` pitch negated so nose-up is `+`); `MSP_ATTITUDE` (`roll / 10`, `-pitch / 10`, `yaw`).
-- **Custom ESP32 (MPU6050)**: Datasheet `16384 LSB/g` (`±2g`) & `65.5 LSB/(deg/s)` (`±500 deg/s`), converting chip FLU `(X=Fwd, Y=Left, Z=Up)` to canonical FRD `(x, -y, -z)`. Ready-to-flash Arduino sketch and wiring guide are in `firmware/esp32_mpu6050/`.
+- **MAVLink (`ArduPilot` / `PX4`)**: `SCALED_IMU`/`SCALED_IMU2`/`RAW_IMU` (`mG` -> `m/s²`, `mrad/s` -> `deg/s`), `HIGHRES_IMU` (`m/s²`, `rad/s` -> `deg/s`), `ATTITUDE` (`rad` -> `deg`).
+- **Betaflight (`MSP v1`)**: `MSP_RAW_IMU` (`512 LSB/g`, upright `accZ = +512` negated to `-9.80665`; `gyroRateDps(1)` pitch negated so nose-up is `+`); `MSP_ATTITUDE` (`roll / 10`, `-pitch / 10`, `yaw`).
+- **Custom ESP32 (`MPU6050`)**: Datasheet `16384 LSB/g` (`±2g`) & `65.5 LSB/(deg/s)` (`±500 deg/s`), converting chip FLU `(X=Fwd, Y=Left, Z=Up)` to canonical FRD `(x, -y, -z)`. Ready-to-flash Arduino sketch and wiring steps are in [firmware/esp32_mpu6050/](firmware/esp32_mpu6050/).
 
-## Setup, Tests & Launch
+## Local Setup, Tests & Vercel Deployment
 
 ```powershell
 python -m venv .venv
@@ -51,4 +47,4 @@ pytest -v
 python app.py
 ```
 
-Open **http://localhost:8501** in your browser.
+Open **http://localhost:8501** locally, or deploy directly to Vercel (configured via [vercel.json](vercel.json) with `app.py` as the FastAPI entrypoint).

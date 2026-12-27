@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket backend for Drone GyroCheck AI (http://localhost:8501)."""
+"""FastAPI backend for Drone GyroCheck AI (Vercel serverless + local mode compatible)."""
 
 from __future__ import annotations
 
@@ -7,18 +7,16 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import io
-import json
-from pathlib import Path
+import os
 import time
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
-import yaml
 
 from gyrocheck.adapters import (
     BetaflightMSPAdapter,
@@ -29,7 +27,13 @@ from gyrocheck.adapters import (
     SimulatorAdapter,
     list_serial_ports,
 )
-from gyrocheck.config_loader import DEFAULT_CONFIG_PATH, PROJECT_ROOT, load_config, save_config
+from gyrocheck.config_loader import (
+    DEFAULT_CONFIG_PATH,
+    PROJECT_ROOT,
+    load_config,
+    parse_config_yaml,
+    save_config,
+)
 from gyrocheck.diagnostics import DiagnosticReportData
 from gyrocheck.live_diagnostics import (
     AngleHoldTracker,
@@ -65,8 +69,19 @@ from gyrocheck.sample_data import (
 from gyrocheck.validation import AXIS_COLUMNS
 
 WEB_DIR = PROJECT_ROOT / "web"
-PROFILE_PATH = PROJECT_ROOT / "config" / "drone_profile.json"
 FIRMWARE_DIR = PROJECT_ROOT / "firmware" / "esp32_mpu6050"
+
+ESP32_WIFI_DISABLED_REASON = (
+    "ESP32 Wi-Fi mode is disabled online (Vercel/HTTPS) because browsers block mixed-content "
+    "or raw TCP/WS connections from HTTPS to local LAN IPs (192.168.x.x), and cloud serverless "
+    "functions cannot reach your private home/lab Wi-Fi network. Use Custom ESP32 over USB "
+    "(Web Serial API) or run GyroCheck locally for ESP32 Wi-Fi."
+)
+
+
+def is_vercel_env() -> bool:
+    """Detect whether the app is executing inside Vercel serverless infrastructure."""
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 
 
 class SimControlRequest(BaseModel):
@@ -89,13 +104,19 @@ class AngleTestStartRequest(BaseModel):
     hold_seconds: float | None = Field(default=None, ge=0.5, le=10.0)
 
 
+class LivePdfPayload(BaseModel):
+    drone_name: str | None = None
+    live_summary: dict[str, Any]
+    samples: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class AppRuntimeState:
-    """In-process telemetry buffer, active adapter, and session diagnostic state."""
+    """Local-mode runtime state (never relied upon for Vercel persistence)."""
 
     def __init__(self) -> None:
-        self.setup = self._load_profile()
+        self.setup = DroneSetupRequest()
         self.adapter: IMUAdapter | None = None
-        self.mode: str = "simulator"  # "live" or "simulator"
+        self.mode: str = "simulator"
         self.connected: bool = False
         self.firmware_blocked_msg: str | None = None
         self.detected_firmware: str | None = None
@@ -118,20 +139,6 @@ class AppRuntimeState:
         self.last_csv_report: DiagnosticReportData | None = None
         self.last_csv_label: str = ""
         self.last_csv_drone_name: str = self.setup.drone_name
-
-    def _load_profile(self) -> DroneSetupRequest:
-        if PROFILE_PATH.exists():
-            try:
-                data = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
-                return DroneSetupRequest(**data)
-            except Exception:
-                pass
-        return DroneSetupRequest()
-
-    def save_profile(self, setup: DroneSetupRequest) -> None:
-        self.setup = setup
-        PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        PROFILE_PATH.write_text(setup.model_dump_json(indent=2), encoding="utf-8")
 
     def reset_live_session(self) -> None:
         self.sample_buffer.clear()
@@ -160,7 +167,7 @@ async def lifespan(_app: FastAPI):
         state.adapter = None
 
 
-app = FastAPI(title="Drone GyroCheck AI", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Drone GyroCheck AI", version="2.1.0", lifespan=lifespan)
 
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -173,12 +180,18 @@ def index() -> FileResponse:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    vercel = is_vercel_env()
     rig = MotorizedRigStatus()
     return {
         "status": "ok",
+        "is_vercel": vercel,
+        "deployment_mode": "vercel" if vercel else "local",
+        "esp32_wifi_allowed": not vercel,
+        "esp32_wifi_disabled_reason": ESP32_WIFI_DISABLED_REASON if vercel else "",
+        "server_serial_available": not vercel,
         "safety_mode": "READ-ONLY (Never arms or drives motors)",
         "motorized_rig_stub": asdict(rig),
-        "connected": state.connected,
+        "connected": state.connected if not vercel else False,
         "mode": state.mode,
         "disclaimer": DISCLAIMER_TEXT,
     }
@@ -186,11 +199,14 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/ports")
 def api_ports() -> dict[str, Any]:
-    return {"ports": list_serial_ports()}
+    if is_vercel_env():
+        return {"ports": [], "use_web_serial": True}
+    return {"ports": list_serial_ports(), "use_web_serial": False}
 
 
 @app.get("/api/setup")
 def api_get_setup() -> dict[str, Any]:
+    vercel = is_vercel_env()
     return {
         "setup": state.setup.model_dump(),
         "valid_matrix": VALID_SETUP_MATRIX,
@@ -199,7 +215,11 @@ def api_get_setup() -> dict[str, Any]:
             "board": BOARD_LABELS,
             "connection": CONNECTION_LABELS,
         },
-        "ports": list_serial_ports(),
+        "ports": [] if vercel else list_serial_ports(),
+        "is_vercel": vercel,
+        "esp32_wifi_allowed": not vercel,
+        "esp32_wifi_disabled_reason": ESP32_WIFI_DISABLED_REASON,
+        "storage_mode": "browser_localStorage",
     }
 
 
@@ -208,16 +228,24 @@ def api_save_setup(setup: DroneSetupRequest) -> dict[str, Any]:
     ok, msg = validate_drone_setup(setup)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
-    state.save_profile(setup)
+    if is_vercel_env() and setup.connection == "wifi":
+        raise HTTPException(status_code=400, detail=ESP32_WIFI_DISABLED_REASON)
+    # Do not write files on server; return validated config for browser localStorage persistence.
+    state.setup = setup
     state.live_summary.drone_name = setup.drone_name
-    return {"ok": True, "message": msg, "setup": setup.model_dump()}
+    return {
+        "ok": True,
+        "message": msg,
+        "setup": setup.model_dump(),
+        "storage_mode": "browser_localStorage",
+    }
 
 
 @app.get("/api/config")
 def api_get_config() -> dict[str, Any]:
     cfg = load_config(DEFAULT_CONFIG_PATH)
     raw_yaml = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
-    return {"config": cfg, "yaml_text": raw_yaml}
+    return {"config": cfg, "yaml_text": raw_yaml, "is_vercel": is_vercel_env()}
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -227,14 +255,18 @@ class ConfigUpdateRequest(BaseModel):
 @app.post("/api/config")
 def api_update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
     try:
-        parsed = yaml.safe_load(req.yaml_text)
-        if not isinstance(parsed, dict):
-            raise ValueError("Config YAML must be a mapping.")
-        save_config(parsed, DEFAULT_CONFIG_PATH)
-        cfg = load_config(DEFAULT_CONFIG_PATH)
-        return {"ok": True, "config": cfg}
+        cfg = parse_config_yaml(req.yaml_text)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid YAML configuration: {exc}")
+
+    if is_vercel_env():
+        return {"ok": True, "config": cfg, "persisted": "browser_only"}
+
+    try:
+        save_config(cfg, DEFAULT_CONFIG_PATH)
+        return {"ok": True, "config": cfg, "persisted": "server_and_browser"}
+    except OSError:
+        return {"ok": True, "config": cfg, "persisted": "browser_only"}
 
 
 @app.get("/api/esp32/firmware")
@@ -247,13 +279,25 @@ def api_esp32_firmware() -> dict[str, str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Local Mode Hardware/Simulator Endpoints (Browser Web Serial & Browser Sim
+# handle online Vercel execution directly without server state)
+# ---------------------------------------------------------------------------
+
+
 class LiveConnectRequest(BaseModel):
-    mode: str = "simulator"  # "simulator" or "live"
+    mode: str = "simulator"
     setup: DroneSetupRequest | None = None
 
 
 @app.post("/api/live/connect")
 def api_live_connect(req: LiveConnectRequest) -> dict[str, Any]:
+    if is_vercel_env():
+        raise HTTPException(
+            status_code=400,
+            detail="Server-side USB/Wi-Fi streaming is unavailable on Vercel. Use Browser Web Serial API for USB or Browser Simulator.",
+        )
+
     if state.adapter is not None:
         state.adapter.disconnect()
         state.adapter = None
@@ -263,9 +307,7 @@ def api_live_connect(req: LiveConnectRequest) -> dict[str, Any]:
         ok, msg = validate_drone_setup(setup)
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
-        state.save_profile(setup)
-    else:
-        state.save_profile(setup)
+    state.setup = setup
 
     state.mode = "simulator" if req.mode == "simulator" else "live"
 
@@ -304,11 +346,7 @@ def api_live_connect(req: LiveConnectRequest) -> dict[str, Any]:
     if not probe.connected or probe.blocked:
         state.connected = False
         state.firmware_blocked_msg = probe.details
-        return {
-            "connected": False,
-            "blocked": True,
-            "probe": asdict(probe),
-        }
+        return {"connected": False, "blocked": True, "probe": asdict(probe)}
 
     state.adapter = adapter
     state.connected = True
@@ -335,7 +373,7 @@ def api_live_disconnect() -> dict[str, Any]:
 @app.post("/api/live/sim-control")
 def api_sim_control(req: SimControlRequest) -> dict[str, Any]:
     if not isinstance(state.adapter, SimulatorAdapter):
-        raise HTTPException(status_code=400, detail="Simulator controls are only active in Simulator mode.")
+        raise HTTPException(status_code=400, detail="Server simulator controls are only active in local backend mode.")
     if req.motion_mode is not None:
         state.adapter.set_motion(
             req.motion_mode,  # type: ignore[arg-type]
@@ -352,7 +390,6 @@ def api_sim_control(req: SimControlRequest) -> dict[str, Any]:
 
 
 def _collect_samples_blocking(duration_s: float) -> list[CanonicalIMUSample]:
-    """Collect fresh samples from active adapter for calibration or guided tilt."""
     if not state.connected or state.adapter is None:
         return []
     collected: list[CanonicalIMUSample] = []
@@ -370,11 +407,10 @@ def _collect_samples_blocking(duration_s: float) -> list[CanonicalIMUSample]:
 @app.post("/api/live/calibrate")
 async def api_live_calibrate() -> dict[str, Any]:
     if not state.connected or state.adapter is None:
-        raise HTTPException(status_code=400, detail="Connect to Simulator or Drone IMU first.")
+        raise HTTPException(status_code=400, detail="Connect to local Simulator or Drone IMU first.")
     cfg = load_config(DEFAULT_CONFIG_PATH)
     dur = min(2.5, float(cfg["live_test"]["calibration_duration_s"]))
 
-    # Use recent stationary samples or actively collect fresh window if buffer is small
     recent = list(state.sample_buffer)[-45:]
     if len(recent) < 25:
         recent = await asyncio.to_thread(_collect_samples_blocking, dur)
@@ -401,7 +437,7 @@ async def api_live_calibrate() -> dict[str, Any]:
 @app.post("/api/live/guided-tilt/start")
 def api_guided_tilt_start(direction: TiltDirection) -> dict[str, Any]:
     if not state.connected or state.adapter is None:
-        raise HTTPException(status_code=400, detail="Connect to Simulator or Drone IMU first.")
+        raise HTTPException(status_code=400, detail="Connect to local Simulator or Drone IMU first.")
     state.guided_capture_samples.clear()
     state.guided_capture_active = True
     if isinstance(state.adapter, SimulatorAdapter):
@@ -412,7 +448,7 @@ def api_guided_tilt_start(direction: TiltDirection) -> dict[str, Any]:
 @app.post("/api/live/guided-tilt/evaluate")
 def api_guided_tilt_evaluate(req: GuidedTiltRequest) -> dict[str, Any]:
     if not state.connected or state.adapter is None:
-        raise HTTPException(status_code=400, detail="Connect to Simulator or Drone IMU first.")
+        raise HTTPException(status_code=400, detail="Connect to local Simulator or Drone IMU first.")
     cfg = load_config(DEFAULT_CONFIG_PATH)
     state.guided_capture_active = False
     samples = list(state.guided_capture_samples)
@@ -434,7 +470,7 @@ def api_guided_tilt_evaluate(req: GuidedTiltRequest) -> dict[str, Any]:
 @app.post("/api/live/angle-test/start")
 def api_angle_test_start(req: AngleTestStartRequest) -> dict[str, Any]:
     if not state.connected or state.adapter is None:
-        raise HTTPException(status_code=400, detail="Connect to Simulator or Drone IMU first.")
+        raise HTTPException(status_code=400, detail="Connect to local Simulator or Drone IMU first.")
     cfg = load_config(DEFAULT_CONFIG_PATH)
     tol = float(req.tolerance_deg) if req.tolerance_deg is not None else float(cfg["live_test"]["angle_tolerance_deg"])
     hold = float(req.hold_seconds) if req.hold_seconds is not None else float(cfg["live_test"]["angle_hold_seconds"])
@@ -488,13 +524,24 @@ def api_angle_test_finish() -> dict[str, Any]:
 
 
 @app.post("/api/live/report/pdf")
-def api_live_pdf_report(drone_name: str | None = None) -> Response:
-    summary = state.live_summary.to_dict()
-    if drone_name:
-        summary["drone_name"] = drone_name
-    samples_dicts = [s.to_dict() for s in list(state.sample_buffer)[-400:]]
+def api_live_pdf_report(
+    drone_name: str | None = None,
+    payload: LivePdfPayload | None = Body(default=None),
+) -> Response:
+    """Statelessly build a Live Test PDF report from client payload (or local runtime fallback)."""
+    if payload is not None:
+        summary = dict(payload.live_summary)
+        if payload.drone_name or drone_name:
+            summary["drone_name"] = (payload.drone_name or drone_name or "MyQuad-01").strip()
+        samples_dicts = list(payload.samples[-400:])
+    else:
+        summary = state.live_summary.to_dict()
+        if drone_name:
+            summary["drone_name"] = drone_name
+        samples_dicts = [s.to_dict() for s in list(state.sample_buffer)[-400:]]
+
     pdf_bytes = generate_live_pdf_report(summary, samples=samples_dicts)
-    filename = build_report_filename(summary["drone_name"], "live")
+    filename = build_report_filename(str(summary.get("drone_name") or "MyQuad-01"), "live")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -524,14 +571,15 @@ async def websocket_live(websocket: WebSocket) -> None:
                     if state.angle_tracker is not None:
                         angle_status = state.angle_tracker.update(sample)
 
-                    payload = {
-                        "type": "telemetry",
-                        "sample": sample.to_dict(),
-                        "angle_test": angle_status,
-                        "calibrated": state.calibration.calibrated,
-                        "gyro_bias_dps": [round(float(x), 3) for x in state.calibration.gyro_bias_dps],
-                    }
-                    await websocket.send_json(payload)
+                    await websocket.send_json(
+                        {
+                            "type": "telemetry",
+                            "sample": sample.to_dict(),
+                            "angle_test": angle_status,
+                            "calibrated": state.calibration.calibrated,
+                            "gyro_bias_dps": [round(float(x), 3) for x in state.calibration.gyro_bias_dps],
+                        }
+                    )
                 else:
                     elapsed = now - state.last_sample_wall_t
                     if elapsed >= disconnect_timeout and not state.disconnect_notified:
@@ -551,7 +599,7 @@ async def websocket_live(websocket: WebSocket) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: CSV Analysis & PDF Reporting Endpoints
+# Stateless CSV Analysis & PDF Reporting Endpoints
 # ---------------------------------------------------------------------------
 
 
@@ -567,7 +615,6 @@ def _serialize_csv_report(report: DiagnosticReportData, dataset_label: str) -> d
     mech = report.mechanical
     val = report.validation
 
-    t_ds, _ = _downsample_series(proc.time_s, proc.time_s, 600)
     idx = np.linspace(0, len(proc.time_s) - 1, min(len(proc.time_s), 600), dtype=int)
 
     time_series = {
@@ -605,7 +652,6 @@ def _serialize_csv_report(report: DiagnosticReportData, dataset_label: str) -> d
         f_psd, v_psd = _downsample_series(ax.psd_freqs_hz, ax.psd_values, 400)
         spectra[col] = {"fft_f": f_fft, "fft_a": a_fft, "psd_f": f_psd, "psd_v": v_psd}
 
-        # Downsample spectrogram matrix cleanly for browser heatmap
         step_t = max(1, len(ax.spec_times_s) // 60)
         step_f = max(1, len(ax.spec_freqs_hz) // 60)
         spectrograms[col] = {
@@ -684,6 +730,57 @@ def _serialize_csv_report(report: DiagnosticReportData, dataset_label: str) -> d
     }
 
 
+def _resolve_config_from_yaml(thresholds_yaml: str | None) -> dict[str, Any]:
+    if thresholds_yaml and thresholds_yaml.strip():
+        try:
+            return parse_config_yaml(thresholds_yaml)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid thresholds_yaml override: {exc}")
+    return load_config(DEFAULT_CONFIG_PATH)
+
+
+async def _run_csv_pipeline_from_inputs(
+    file: UploadFile | None,
+    sample_scenario: str | None,
+    fs_hz: float,
+    rpm: float | None,
+    blade_count: int | None,
+    thresholds_yaml: str | None,
+) -> tuple[DiagnosticReportData, str]:
+    cfg = _resolve_config_from_yaml(thresholds_yaml)
+
+    if file is not None:
+        raw_bytes = await file.read()
+        try:
+            df_in = pd.read_csv(io.BytesIO(raw_bytes))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not parse CSV file: {exc}")
+        dataset_label = f"Uploaded: {file.filename or 'telemetry.csv'}"
+    elif sample_scenario:
+        if sample_scenario == "hand_tilt":
+            s = generate_hand_tilt_sample(fs_hz=min(fs_hz, 400.0))
+        else:
+            s = generate_sample_data(
+                sample_scenario,
+                fs_hz=fs_hz,
+                duration_s=6.0,
+                rpm=float(rpm) if rpm and rpm > 0 else 6000.0,
+                blade_count=int(blade_count) if blade_count and blade_count > 0 else 3,
+            )
+        df_in = s.df
+        dataset_label = f"Sample: {s.display_name} ({int(s.fs_hz)} Hz)"
+    else:
+        raise HTTPException(status_code=400, detail="Provide either a CSV file upload or a sample_scenario.")
+
+    rpm_clean = float(rpm) if rpm is not None and rpm > 0 else None
+    blades_clean = int(blade_count) if blade_count is not None and blade_count > 0 else None
+
+    val, report = analyze_imu_dataframe(df_in, rpm=rpm_clean, blade_count=blades_clean, config=cfg)
+    if not val.is_valid or report is None:
+        raise HTTPException(status_code=400, detail="; ".join(val.errors or ["Invalid IMU CSV telemetry."]))
+    return report, dataset_label
+
+
 @app.get("/api/csv/samples")
 def api_csv_samples() -> dict[str, Any]:
     items = [
@@ -722,39 +819,11 @@ async def api_csv_analyze(
     rpm: float | None = Form(default=None),
     blade_count: int | None = Form(default=None),
     drone_name: str = Form(default="MyQuad-01"),
+    thresholds_yaml: str | None = Form(default=None),
 ) -> dict[str, Any]:
-    cfg = load_config(DEFAULT_CONFIG_PATH)
-
-    if file is not None:
-        raw_bytes = await file.read()
-        try:
-            df_in = pd.read_csv(io.BytesIO(raw_bytes))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not parse CSV file: {exc}")
-        dataset_label = f"Uploaded: {file.filename or 'telemetry.csv'}"
-    elif sample_scenario:
-        if sample_scenario == "hand_tilt":
-            s = generate_hand_tilt_sample(fs_hz=min(fs_hz, 400.0))
-        else:
-            s = generate_sample_data(
-                sample_scenario,
-                fs_hz=fs_hz,
-                duration_s=6.0,
-                rpm=float(rpm) if rpm and rpm > 0 else 6000.0,
-                blade_count=int(blade_count) if blade_count and blade_count > 0 else 3,
-            )
-        df_in = s.df
-        dataset_label = f"Sample: {s.display_name} ({int(s.fs_hz)} Hz)"
-    else:
-        raise HTTPException(status_code=400, detail="Provide either a CSV file upload or a sample_scenario.")
-
-    rpm_clean = float(rpm) if rpm is not None and rpm > 0 else None
-    blades_clean = int(blade_count) if blade_count is not None and blade_count > 0 else None
-
-    val, report = analyze_imu_dataframe(df_in, rpm=rpm_clean, blade_count=blades_clean, config=cfg)
-    if not val.is_valid or report is None:
-        raise HTTPException(status_code=400, detail="; ".join(val.errors or ["Invalid IMU CSV telemetry."]))
-
+    report, dataset_label = await _run_csv_pipeline_from_inputs(
+        file, sample_scenario, fs_hz, rpm, blade_count, thresholds_yaml
+    )
     state.last_csv_report = report
     state.last_csv_label = dataset_label
     state.last_csv_drone_name = drone_name.strip() or state.setup.drone_name
@@ -762,15 +831,28 @@ async def api_csv_analyze(
 
 
 @app.post("/api/csv/report/pdf")
-def api_csv_pdf_report(drone_name: str | None = None) -> Response:
-    if state.last_csv_report is None:
-        raise HTTPException(status_code=400, detail="Run a CSV analysis before downloading a PDF report.")
+async def api_csv_pdf_report(
+    file: UploadFile | None = File(default=None),
+    sample_scenario: str | None = Form(default=None),
+    fs_hz: float = Form(default=1000.0),
+    rpm: float | None = Form(default=None),
+    blade_count: int | None = Form(default=None),
+    drone_name: str | None = Form(default=None),
+    thresholds_yaml: str | None = Form(default=None),
+) -> Response:
+    """Statelessly build CSV PDF report directly from form inputs (with local cache fallback)."""
+    if file is not None or sample_scenario:
+        report, dataset_label = await _run_csv_pipeline_from_inputs(
+            file, sample_scenario, fs_hz, rpm, blade_count, thresholds_yaml
+        )
+    elif state.last_csv_report is not None:
+        report = state.last_csv_report
+        dataset_label = state.last_csv_label
+    else:
+        raise HTTPException(status_code=400, detail="Provide a CSV file or sample_scenario to generate a PDF report.")
+
     d_name = (drone_name or "").strip() or state.last_csv_drone_name or state.setup.drone_name
-    pdf_bytes = generate_pdf_report(
-        state.last_csv_report,
-        dataset_label=state.last_csv_label,
-        drone_name=d_name,
-    )
+    pdf_bytes = generate_pdf_report(report, dataset_label=dataset_label, drone_name=d_name)
     filename = build_report_filename(d_name, "csv")
     return Response(
         content=pdf_bytes,

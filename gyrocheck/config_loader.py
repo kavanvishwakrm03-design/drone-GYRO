@@ -124,23 +124,15 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
-    """Load diagnostic thresholds from YAML and validate structure."""
-    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    if not path.exists():
-        raise FileNotFoundError(f"Threshold config file not found: {path}")
-
-    with path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
-
+def parse_config_yaml(yaml_text: str) -> dict[str, Any]:
+    """Parse and validate diagnostic configuration from an in-memory YAML string."""
+    raw = yaml.safe_load(yaml_text)
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
-        raise ValueError(f"Config file {path} must define a YAML mapping.")
+        raise ValueError("Config YAML must define a YAML mapping.")
 
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
-
-    # Normalize verdict weights so combined score remains in [0, 1].
     v_cfg = cfg["verdict"]
     ai_w = float(v_cfg["ai_weight"])
     rules_w = float(v_cfg["rules_weight"])
@@ -149,8 +141,16 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("verdict.ai_weight + verdict.rules_weight must be positive.")
     v_cfg["ai_weight"] = ai_w / total_w
     v_cfg["rules_weight"] = rules_w / total_w
-
     return cfg
+
+
+def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Load diagnostic thresholds from YAML and validate structure."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    if not path.exists():
+        raise FileNotFoundError(f"Threshold config file not found: {path}")
+
+    return parse_config_yaml(path.read_text(encoding="utf-8"))
 
 
 def save_config(config: dict[str, Any], config_path: str | Path | None = None) -> Path:

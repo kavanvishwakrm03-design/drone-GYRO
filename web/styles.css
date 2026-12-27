@@ -51,7 +51,15 @@ code { background: #1e293b; padding: 0.1rem 0.35rem; border-radius: 4px; font-si
   padding: 0.3rem 0.65rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
 }
 .pill-safety { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
+.pill-env { background: rgba(59, 130, 246, 0.18); color: #93c5fd; border: 1px solid rgba(59,130,246,0.45); }
 .pill-rig { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border: 1px solid var(--border); }
+
+.history-list { display: flex; flex-direction: column; gap: 0.5rem; }
+.history-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;
+  background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px; padding: 0.55rem 0.75rem;
+}
+.history-meta { font-size: 0.85rem; }
 
 .disclaimer-strip {
   background: #172554;

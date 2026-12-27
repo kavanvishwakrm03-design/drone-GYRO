@@ -1,0 +1,226 @@
+"""Tests for Vercel stateless deployment mode, ESP32 Wi-Fi online guard, and JS Web Serial parsers."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+
+from fastapi.testclient import TestClient
+from pymavlink.dialects.v20 import common as mavlink2
+import pytest
+
+from gyrocheck.adapters.betaflight import (
+    MSP_ATTITUDE,
+    MSP_FC_VARIANT,
+    MSP_RAW_IMU,
+    build_msp_response,
+)
+from gyrocheck.config_loader import PROJECT_ROOT
+from gyrocheck.server import app, state
+
+
+def _find_node() -> str | None:
+    found = shutil.which("node")
+    if found:
+        return found
+    candidate = Path(r"C:\Users\MANISHA AS\AppData\Local\Programs\nodejs\node.exe")
+    return str(candidate) if candidate.exists() else None
+
+
+def test_vercel_mode_stateless_and_wifi_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERCEL", "1")
+    client = TestClient(app)
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    h = r_health.json()
+    assert h["is_vercel"] is True
+    assert h["esp32_wifi_allowed"] is False
+    assert h["server_serial_available"] is False
+
+    # ESP32 Wi-Fi rejected on Vercel with clear explanation
+    r_wifi = client.post(
+        "/api/setup",
+        json={"drone_name": "LabESP", "firmware": "custom_esp32", "board": "esp32", "connection": "wifi"},
+    )
+    assert r_wifi.status_code == 400
+    assert "disabled online" in r_wifi.json()["detail"].lower()
+
+    # Valid Web Serial USB setup works without writing config/drone_profile.json
+    profile_path = PROJECT_ROOT / "config" / "drone_profile.json"
+    if profile_path.exists():
+        profile_path.unlink()
+    r_ok = client.post(
+        "/api/setup",
+        json={"drone_name": "VercelQuad", "firmware": "betaflight", "board": "stm32", "connection": "usb"},
+    )
+    assert r_ok.status_code == 200
+    assert not profile_path.exists()
+
+    # Config update validates in-memory without failing on read-only FS
+    r_cfg = client.post("/api/config", json={"yaml_text": "verdict:\n  abnormal_score: 0.55\n"})
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["persisted"] == "browser_only"
+
+    # Server-side /api/live/connect disabled on Vercel (directs to Web Serial)
+    r_live = client.post("/api/live/connect", json={"mode": "live"})
+    assert r_live.status_code == 400
+    assert "web serial" in r_live.json()["detail"].lower()
+
+    # Stateless CSV PDF report works with zero server-cached state
+    state.last_csv_report = None
+    r_csv_pdf = client.post(
+        "/api/csv/report/pdf",
+        data={
+            "sample_scenario": "propeller_imbalance",
+            "fs_hz": "1000",
+            "rpm": "6000",
+            "blade_count": "3",
+            "drone_name": "VercelQuad",
+        },
+    )
+    assert r_csv_pdf.status_code == 200
+    assert r_csv_pdf.content.startswith(b"%PDF-")
+    assert "GyroCheck_VercelQuad_csv_" in r_csv_pdf.headers["content-disposition"]
+
+    # Stateless Live PDF report accepts browser payload directly
+    r_live_pdf = client.post(
+        "/api/live/report/pdf",
+        json={
+            "drone_name": "VercelQuad",
+            "live_summary": {
+                "drone_name": "VercelQuad",
+                "firmware": "betaflight",
+                "board": "stm32",
+                "connection": "usb",
+                "calibration_gyro": {"status": "green", "message": "Calibrated via Web Serial"},
+                "calibration_accel": {"status": "green", "message": "Level verified"},
+                "guided_tilt_results": {},
+                "angle_test_results": [],
+            },
+            "samples": [
+                {"time_s": i * 0.02, "roll_deg": 1.0, "pitch_deg": -2.0, "yaw_deg": 0.0, "gx": 0.1, "gy": -0.2, "gz": 0.0}
+                for i in range(25)
+            ],
+        },
+    )
+    assert r_live_pdf.status_code == 200
+    assert r_live_pdf.content.startswith(b"%PDF-")
+    assert "GyroCheck_VercelQuad_live_" in r_live_pdf.headers["content-disposition"]
+
+
+def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
+    node_bin = _find_node()
+    if node_bin is None:
+        pytest.skip("Node.js binary not found for JS unit test execution.")
+
+    # Generate real binary Betaflight MSP and MAVLink v2 packets in Python to feed JS parsers
+    msp_bytes = list(
+        build_msp_response(MSP_FC_VARIANT, b"BTFL")
+        + build_msp_response(MSP_ATTITUDE, struct.pack("<3h", 140, -180, 90))
+        + build_msp_response(MSP_RAW_IMU, struct.pack("<9h", 0, 0, 512, 15, -20, 35, 0, 0, 0))
+    )
+
+    mav = mavlink2.MAVLink(None)
+    mav.srcSystem = 1
+    mav.srcComponent = 1
+    mav_hb_px4 = list(mav.heartbeat_encode(2, 12, 0, 0, 4, 3).pack(mav))
+    mav_scaled = list(
+        mav.scaled_imu_encode(
+            1000, 0, -500, -1000,
+            int(round(math.radians(30.0) * 1000)),
+            int(round(math.radians(-15.0) * 1000)),
+            int(round(math.radians(45.0) * 1000)),
+            0, 0, 0,
+        ).pack(mav)
+    )
+    mav_att = list(
+        mav.attitude_encode(1000, math.radians(12.0), math.radians(25.0), math.radians(-90.0), 0.0, 0.0, 0.0).pack(mav)
+    )
+
+    js_script = f"""
+    const assert = require('assert');
+    const ws = require({json.dumps(str(PROJECT_ROOT / "web" / "webserial.js"))});
+    const eng = require({json.dumps(str(PROJECT_ROOT / "web" / "live_engine.js"))});
+
+    // 1. Read-only safety block on MSP motor/RC commands
+    assert.throws(() => ws.buildMspRequest(214), /Safety block/);
+    assert.throws(() => ws.buildMspRequest(200), /Safety block/);
+    const req = ws.buildMspRequest(102);
+    assert.strictEqual(req[0], 0x24);
+
+    // 2. Betaflight MSP decoding
+    const mspQueue = {json.dumps(msp_bytes)};
+    const mspFrames = ws.parseMspFrames(mspQueue);
+    assert.strictEqual(mspFrames.length, 3);
+    assert.strictEqual(ws.decodeMspFcVariant(mspFrames[0].payload), "betaflight");
+    const att = ws.decodeMspAttitude(mspFrames[1].payload);
+    assert.strictEqual(att.roll_deg, 14.0);
+    assert.strictEqual(att.pitch_deg, 18.0);
+    assert.strictEqual(att.yaw_deg, 90.0);
+    const raw = ws.decodeMspRawImu(mspFrames[2].payload);
+    assert.strictEqual(raw.gx, 15);
+    assert.strictEqual(raw.gy, 20);
+    assert(Math.abs(raw.az + 9.80665) < 1e-4);
+
+    // 3. MAVLink v2 binary decoding (PX4 heartbeat, SCALED_IMU, ATTITUDE)
+    const mavQueue = {json.dumps(mav_hb_px4 + mav_scaled + mav_att)};
+    const mavFrames = ws.parseMavlinkFrames(mavQueue);
+    assert.strictEqual(mavFrames.length, 3);
+    const hb = ws.decodeMavlinkHeartbeat(mavFrames[0].payload);
+    assert.strictEqual(hb.firmware, "px4");
+    assert.strictEqual(ws.detectFirmwareMismatch("ardupilot", hb.firmware).matched, false);
+
+    const sc = ws.decodeMavlinkScaledImu(mavFrames[1].payload);
+    assert(Math.abs(sc.gx - 30.0) < 0.2);
+    assert(Math.abs(sc.gy + 15.0) < 0.2);
+    assert(Math.abs(sc.az + 9.80665) < 0.02);
+
+    const ma = ws.decodeMavlinkAttitude(mavFrames[2].payload);
+    assert(Math.abs(ma.roll_deg - 12.0) < 1e-3);
+    assert(Math.abs(ma.pitch_deg - 25.0) < 1e-3);
+    assert(Math.abs(ma.yaw_deg + 90.0) < 1e-3);
+
+    // 4. ESP32 USB Serial line parser
+    assert.strictEqual(ws.parseEsp32Line("HELLO:ESP32_GYROCHECK").firmware, "custom_esp32");
+    const esp = ws.parseEsp32Line("IMU,1200,0,0,16384,655,-655,0,0,1");
+    assert(Math.abs(esp.sample.az + 9.80665) < 1e-4);
+    assert(Math.abs(esp.sample.gx - 10.0) < 1e-3);
+    assert(Math.abs(esp.sample.gy - 10.0) < 1e-3);
+
+    // 5. BrowserSimulator & Live Engine calibration + tilt + angle hold
+    const sim = new eng.BrowserSimulator("betaflight", null, 50.0);
+    assert.strictEqual(sim.connect().connected, true);
+    const calSamples = [];
+    for (let i = 0; i < 30; i++) {{
+      calSamples.push({{
+        time_s: i * 0.02, gx: 0.1 * Math.sin(i), gy: 0.1 * Math.cos(i), gz: 0.05,
+        ax: 0.02, ay: -0.02, az: -9.80665 + 0.02 * Math.sin(i),
+        roll_deg: 0, pitch_deg: 0, yaw_deg: 0, has_attitude: true
+      }});
+    }}
+    const cal = eng.evaluateCalibration(calSamples);
+    assert.strictEqual(cal.calibrated, true);
+    assert.strictEqual(cal.gyro.status, "green");
+    assert.strictEqual(cal.accelerometer.status, "green");
+
+    const yawStart = {{ time_s: 0, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: -9.80665, roll_deg: 0, pitch_deg: 0, yaw_deg: 160, has_attitude: true }};
+    const tracker = new eng.AngleHoldTracker("yaw", 30, 3.0, 2.0, cal, yawStart);
+    let snap = null;
+    for (let k = 1; k <= 120; k++) {{
+      const rel = k <= 5 ? k * 6 : 30;
+      const absYaw = ((160 + rel + 180) % 360) - 180;
+      snap = tracker.update({{ time_s: k * 0.02, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: -9.80665, roll_deg: 0, pitch_deg: 0, yaw_deg: absYaw, has_attitude: true }});
+    }}
+    assert.strictEqual(snap.gyro_passed, true);
+    assert.strictEqual(snap.accel_passed, true);
+    console.log("JS_VERIFICATION_OK");
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    assert "JS_VERIFICATION_OK" in proc.stdout

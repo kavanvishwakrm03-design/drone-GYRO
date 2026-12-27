@@ -6,7 +6,10 @@ import math
 import time
 from typing import Any
 
-from pymavlink import mavutil
+try:
+    from pymavlink import mavutil
+except ImportError:
+    mavutil = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
 from gyrocheck.models import CanonicalIMUSample
@@ -139,6 +142,9 @@ class MAVLinkAdapter(IMUAdapter):
                 details=msg,
                 errors=[msg],
             )
+        if mavutil is None:
+            msg = "pymavlink is not installed on the server. Use Browser Web Serial API for USB devices."
+            return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, self.port or "none", msg, [msg])
         try:
             self._conn = mavutil.mavlink_connection(self.port, baud=self.baudrate)
             hb = self._conn.wait_heartbeat(timeout=self.heartbeat_timeout_s)

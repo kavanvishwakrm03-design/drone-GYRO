@@ -8,7 +8,10 @@ import socket
 import time
 from typing import Any
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
 from gyrocheck.models import CanonicalIMUSample
@@ -244,6 +247,9 @@ class ESP32Adapter(IMUAdapter):
         endpoint = self.port if self.connection_type == "usb" else f"{self.wifi_host}:{self.wifi_port}"
         try:
             if self.connection_type == "usb":
+                if serial is None:
+                    msg = "pyserial is not installed on the server. Use Browser Web Serial API for USB devices."
+                    return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, endpoint, msg, [msg])
                 if not self.port:
                     msg = "No USB serial port specified for Custom ESP32."
                     return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, endpoint, msg, [msg])

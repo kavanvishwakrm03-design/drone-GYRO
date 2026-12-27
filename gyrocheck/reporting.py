@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
 import re
+
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "matplotlib"))
 
 import matplotlib
 matplotlib.use("Agg")

@@ -16,6 +16,7 @@
       </div>
     </div>
     <div class="topbar-meta">
+      <span class="pill pill-env" id="envBadge">Mode: Detecting...</span>
       <span class="pill pill-safety" id="safetyBadge">READ-ONLY: Motors &amp; Arming Disabled</span>
       <span class="pill pill-rig" id="rigBadge" title="MotorizedRigInterface stub">Motorized Rig: Stub Only</span>
       <button class="btn btn-ghost btn-sm" id="btnNavHome">Home</button>
@@ -42,20 +43,20 @@
     <section id="viewHome" class="view active">
       <div class="home-hero">
         <h2>Select Diagnostic Workflow</h2>
-        <p>Run real-time 3D IMU &amp; sensor verification on hardware or simulator, or perform deep spectral &amp; AI vibration analysis on flight CSV logs.</p>
+        <p>Connect directly via browser Web Serial (USB), run the interactive 3D simulator, or upload CSV telemetry for spectral &amp; AI vibration analysis.</p>
       </div>
       <div class="home-grid">
         <button class="home-card" id="cardLiveTest" data-nav="live">
           <div class="card-icon">🛸</div>
           <h3>Live Test</h3>
-          <p>Connect to ArduPilot, PX4, Betaflight, or Custom ESP32 over USB/Wi-Fi. Real-time 3D drone, still/level calibration, guided tilt checks, and angle hold tests.</p>
+          <p>Read-only Web Serial (USB) for Betaflight MSP, ArduPilot/PX4 MAVLink, &amp; ESP32 USB, plus local ESP32 Wi-Fi mode. Real-time 3D drone, calibration, guided tilt, and angle tests.</p>
           <span class="card-cta">Open Live Test →</span>
         </button>
 
         <button class="home-card" id="cardUploadCsv" data-nav="csv">
           <div class="card-icon">📊</div>
           <h3>Upload CSV</h3>
-          <p>Analyze <code>time_s, gx, gy, gz, ax, ay, az</code> telemetry with filtering, FFT/PSD/spectrogram, rotor 1X &amp; BPF markers, Isolation Forest, and PDF reports.</p>
+          <p>Server-side FastAPI analysis of <code>time_s, gx, gy, gz, ax, ay, az</code> with filtering, FFT/PSD/spectrogram, rotor 1X &amp; BPF markers, Isolation Forest, and PDF reports.</p>
           <span class="card-cta">Open CSV Analysis →</span>
         </button>
 
@@ -69,10 +70,20 @@
 
       <div class="panel setup-summary-bar">
         <div>
-          <strong>Saved Drone Profile:</strong>
+          <strong>Saved Drone Profile (Browser):</strong>
           <span id="homeSetupSummary">Loading...</span>
         </div>
         <button class="btn btn-secondary btn-sm" id="btnHomeChangeSetup">Configure Drone Setup</button>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title-row">
+          <h3>Recent Diagnostics History (Stored in Browser)</h3>
+          <button class="btn btn-ghost btn-sm" id="btnClearHistory">Clear History</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <p class="muted">No diagnostics recorded yet in this browser. Run a CSV analysis or Live/Simulator test to save history locally.</p>
+        </div>
       </div>
     </section>
 
@@ -84,17 +95,25 @@
           <p id="liveConnectionStatus" class="muted">Disconnected</p>
         </div>
         <div class="btn-row">
+          <div id="liveTransportWrap">
+            <select id="liveTransportSelect" title="Connection Transport">
+              <option value="webserial">Browser Web Serial (USB)</option>
+              <option value="local_ws">Local Backend (USB / ESP32 Wi-Fi)</option>
+            </select>
+          </div>
           <button class="btn btn-primary" id="btnLiveConnect">Connect</button>
           <button class="btn btn-secondary hidden" id="btnLiveDisconnect">Disconnect</button>
           <button class="btn btn-accent" id="btnDownloadLivePdf">Download PDF Report</button>
         </div>
       </div>
 
+      <div id="webSerialNotice" class="alert-banner alert-warn hidden"></div>
+
       <!-- Simulator Fault & Motion Injection Controls -->
       <div id="simControlsPanel" class="panel sim-panel hidden">
         <div class="panel-title-row">
           <h3>Simulator Controls &amp; Fault Injection</h3>
-          <span class="muted">Simulates live 50 Hz FRD telemetry</span>
+          <span class="muted">Runs 50 Hz FRD kinematics directly in browser</span>
         </div>
         <div class="sim-controls-grid">
           <div>
@@ -351,7 +370,7 @@
       <!-- Editable thresholds panel -->
       <div id="thresholdsEditorPanel" class="panel hidden">
         <div class="panel-title-row">
-          <h3>Editable Thresholds (<code>config/thresholds.yaml</code>)</h3>
+          <h3>Editable Thresholds (Saved in Browser + Local YAML)</h3>
           <button class="btn btn-primary btn-sm" id="btnSaveThresholds">Save Thresholds</button>
         </div>
         <textarea id="thresholdsYamlText" class="yaml-editor"></textarea>
@@ -484,20 +503,22 @@
         <div>
           <label>Connection</label>
           <select id="setupConnection">
-            <option value="usb">USB Serial</option>
-            <option value="wifi">Wi-Fi (Custom ESP32 only)</option>
+            <option value="usb">USB Serial (Web Serial / Local)</option>
+            <option value="wifi">Wi-Fi (Custom ESP32 local only)</option>
           </select>
         </div>
 
+        <div id="wifiDisabledOnlineBanner" class="alert-banner alert-warn full-span hidden"></div>
+
         <div id="setupUsbBlock" class="full-span">
           <div class="usb-row">
-            <div style="flex:1">
-              <label>Auto-Detected USB Port</label>
+            <div style="flex:1" id="setupServerPortWrap">
+              <label>Local USB Port (Local Mode Only)</label>
               <select id="setupPortSelect"></select>
             </div>
-            <div style="flex:1">
-              <label>Manual Port Backup (e.g. COM3 / /dev/ttyUSB0)</label>
-              <input type="text" id="setupPortManual" placeholder="Enter port if not listed" />
+            <div style="flex:1" id="setupManualPortWrap">
+              <label>Manual Port Backup (Local Mode)</label>
+              <input type="text" id="setupPortManual" placeholder="Web Serial picks port in browser" />
             </div>
             <div style="width:120px">
               <label>Baudrate</label>
@@ -534,7 +555,7 @@
       </div>
 
       <div class="modal-footer">
-        <span class="muted">Selection is remembered automatically.</span>
+        <span class="muted">Selection is remembered in your browser.</span>
         <button class="btn btn-primary" id="btnSaveSetup">Save Drone Setup</button>
       </div>
     </div>
@@ -542,6 +563,8 @@
 
   <script src="/static/drone3d.js"></script>
   <script src="/static/charts.js"></script>
+  <script src="/static/webserial.js"></script>
+  <script src="/static/live_engine.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -6,7 +6,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
-from serial.tools import list_ports
+try:
+    from serial.tools import list_ports
+except ImportError:
+    list_ports = None  # type: ignore[assignment]
 
 from gyrocheck.models import CanonicalIMUSample, FIRMWARE_LABELS
 
@@ -51,6 +54,8 @@ def detect_firmware_mismatch(selected_firmware: str, detected_firmware: str | No
 
 def list_serial_ports() -> list[dict[str, str]]:
     """Auto-detect available USB/UART serial ports with friendly hardware descriptors."""
+    if list_ports is None:
+        return []
     ports = []
     for p in list_ports.comports():
         ports.append(

@@ -6,7 +6,10 @@ import struct
 import time
 from typing import Any
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
 from gyrocheck.models import CanonicalIMUSample
@@ -177,6 +180,9 @@ class BetaflightMSPAdapter(IMUAdapter):
                 details=msg,
                 errors=[msg],
             )
+        if serial is None:
+            msg = "pyserial is not installed on the server. Use Browser Web Serial API for USB devices."
+            return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, self.port or "none", msg, [msg])
         try:
             self._serial = serial.Serial(self.port, baudrate=self.baudrate, timeout=self.timeout_s)
             self._buf.clear()

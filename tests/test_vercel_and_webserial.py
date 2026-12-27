@@ -31,9 +31,36 @@ def _find_node() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
+def test_requirements_include_python_multipart_and_exclude_heavy_local_only_deps() -> None:
+    req_lines = [
+        line.strip().lower()
+        for line in (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(line.startswith("python-multipart") for line in req_lines)
+    for local_only in ("pymavlink", "pyserial", "pytest", "httpx"):
+        assert not any(line.startswith(local_only) for line in req_lines)
+
+    dev_lines = [
+        line.strip().lower()
+        for line in (PROJECT_ROOT / "requirements-dev.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    for pkg in ("pymavlink", "pyserial", "pytest", "httpx"):
+        assert any(line.startswith(pkg) for line in dev_lines)
+
+
 def test_vercel_mode_stateless_and_wifi_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VERCEL", "1")
     client = TestClient(app)
+
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "Drone GyroCheck AI" in r_index.text
+
+    r_openapi = client.get("/openapi.json")
+    assert r_openapi.status_code == 200
+    assert "/api/csv/analyze" in r_openapi.json()["paths"]
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200

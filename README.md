@@ -42,9 +42,9 @@ All adapters (Python and browser Web Serial JS) normalize to canonical aerospace
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 pytest -v
 python app.py
 ```
 
-Open **http://localhost:8501** locally, or deploy directly to Vercel (configured via [vercel.json](vercel.json) with `app.py` as the FastAPI entrypoint).
+Open **http://localhost:8501** locally, or deploy directly to Vercel (configured via [vercel.json](vercel.json) with `app.py` as the FastAPI entrypoint and `requirements.txt` containing only the serverless runtime dependencies, keeping the bundle compact and excluding local-only `pyserial`/`pymavlink`/`pytest` packages).

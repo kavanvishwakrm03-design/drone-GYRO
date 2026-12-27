@@ -167,3 +167,53 @@ def test_motorized_rig_stub_is_readonly_and_disarmed() -> None:
     assert rig.available is False
     assert rig.armed is False
     assert rig.safety_interlock_locked is True
+
+
+def test_expanded_setup_matrix_airframes_boards_baud_and_simulator_arm_state() -> None:
+    # Working combinations across all firmwares and boards
+    ok_cases = [
+        ("ardupilot", "stm32_h7", "vtol_quadplane", "usb", "auto"),
+        ("px4", "stm32_f7", "tiltrotor", "usb", 921600),
+        ("betaflight", "stm32_g4", "hexacopter", "usb", 230400),
+        ("inav", "stm32_f4", "fixed_wing", "usb", 115200),
+        ("custom_serial", "esp32_s3", "tricopter", "wifi", "auto"),
+        ("custom_serial", "rp2040", "tailsitter", "usb", 9600),
+        ("custom_serial", "teensy", "x8", "usb", 500000),
+        ("custom_serial", "arduino", "y6", "usb", 57600),
+    ]
+    for fw, bd, dt, conn, baud in ok_cases:
+        ok, msg = validate_drone_setup(
+            DroneSetupRequest(
+                company_name="AeroTest",
+                drone_name="UnitAirframe",
+                firmware=fw,
+                board=bd,
+                drone_type=dt,
+                connection=conn,
+                baudrate=baud,
+            )
+        )
+        assert ok is True, f"Expected valid for {(fw, bd, dt, conn, baud)}: {msg}"
+
+    # Invalid combinations rejected
+    assert validate_drone_setup(DroneSetupRequest(firmware="betaflight", board="stm32_f4", drone_type="vtol_quadplane", connection="usb"))[0] is False
+    assert validate_drone_setup(DroneSetupRequest(firmware="inav", board="stm32_g4", drone_type="quadcopter", connection="usb"))[0] is False
+    assert validate_drone_setup(DroneSetupRequest(firmware="inav", board="stm32_f4", drone_type="helicopter", connection="usb"))[0] is False
+    assert validate_drone_setup(DroneSetupRequest(firmware="custom_serial", board="rp2040", drone_type="quadcopter", connection="wifi"))[0] is False
+    assert validate_drone_setup(DroneSetupRequest(firmware="custom_serial", board="stm32_f4", drone_type="quadcopter", connection="usb"))[0] is False
+
+    # Baud range check (only 'auto' or 9600..921600)
+    import pytest
+    with pytest.raises(Exception):
+        DroneSetupRequest(baudrate=4800)
+    with pytest.raises(Exception):
+        DroneSetupRequest(baudrate=1500000)
+
+    # Simulator read-only arm_state propagation
+    sim = SimulatorAdapter(selected_firmware="ardupilot")
+    assert sim.connect().connected is True
+    assert sim.read_sample().arm_state == "disarmed"
+    sim.set_arm_mode("armed")
+    assert sim.read_sample().arm_state == "armed"
+    sim.set_arm_mode("unknown")
+    assert sim.read_sample().arm_state == "unknown"

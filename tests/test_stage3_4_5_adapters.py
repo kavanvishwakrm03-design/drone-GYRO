@@ -14,11 +14,13 @@ from gyrocheck.adapters.betaflight import (
     MSP_ATTITUDE,
     MSP_FC_VARIANT,
     MSP_RAW_IMU,
+    MSP_STATUS,
     build_msp_request,
     build_msp_response,
     decode_msp_attitude,
     decode_msp_fc_variant,
     decode_msp_raw_imu,
+    decode_msp_status_armed,
     parse_msp_frames,
 )
 from gyrocheck.adapters.esp32 import decode_mpu6050_raw_to_canonical, parse_esp32_line
@@ -26,6 +28,7 @@ from gyrocheck.adapters.mavlink import (
     MAV_AUTOPILOT_ARDUPILOTMEGA,
     MAV_AUTOPILOT_PX4,
     decode_attitude,
+    decode_heartbeat_arm_state,
     decode_highres_imu,
     decode_scaled_imu,
     map_autopilot_to_firmware,
@@ -138,3 +141,27 @@ def test_esp32_mpu6050_scaling_and_firmware_sketch() -> None:
     ino_text = ino_path.read_text(encoding="utf-8")
     assert "HELLO:ESP32_GYROCHECK" in ino_text
     assert "analogWrite" not in ino_text and "ledcWrite" not in ino_text
+
+
+def test_readonly_arm_state_and_inav_support() -> None:
+    # INAV variant + MSP_STATUS armed/disarmed bit decoding
+    assert decode_msp_fc_variant(b"INAV") == "inav"
+    req_status = build_msp_request(MSP_STATUS)
+    assert req_status[:3] == b"$M<"
+    armed_payload = struct.pack("<HHHI", 250, 0, 1, 0x00000001)
+    disarmed_payload = struct.pack("<HHHI", 250, 0, 1, 0x00000000)
+    assert decode_msp_status_armed(armed_payload) == "armed"
+    assert decode_msp_status_armed(disarmed_payload) == "disarmed"
+    assert decode_msp_status_armed(b"\x00\x01") == "unknown"
+
+    # MAVLink HEARTBEAT arm state flag (0x80)
+    mav = mavlink2.MAVLink(None)
+    hb_disarmed = mav.heartbeat_encode(2, 3, 0, 0, 3, 3)
+    hb_armed = mav.heartbeat_encode(2, 3, 0x80, 0, 3, 3)
+    assert decode_heartbeat_arm_state(hb_disarmed) == "disarmed"
+    assert decode_heartbeat_arm_state(hb_armed) == "armed"
+
+    # Custom Serial handshake & optional armed field
+    fw_cs, _ = parse_esp32_line("HELLO:CUSTOM_SERIAL")
+    assert fw_cs == "custom_serial"
+    assert detect_firmware_mismatch("custom_serial", "custom_esp32")[0] is True

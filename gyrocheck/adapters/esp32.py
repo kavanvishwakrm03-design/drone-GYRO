@@ -14,7 +14,7 @@ except ImportError:
     serial = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
-from gyrocheck.models import CanonicalIMUSample
+from gyrocheck.models import ArmState, CanonicalIMUSample, VALID_SETUP_MATRIX
 
 GRAVITY = 9.80665
 
@@ -72,7 +72,13 @@ def parse_esp32_line(
         fw_tag = text.split(":", 1)[1].strip().upper()
         if "ESP32" in fw_tag:
             return "custom_esp32", None
+        if "CUSTOM" in fw_tag or "SERIAL" in fw_tag:
+            return "custom_serial", None
         return fw_tag.lower(), None
+
+    if text.startswith("ARMED:"):
+        val = text.split(":", 1)[1].strip().upper()
+        return None, None  # handled in adapter state if streaming lines; explicit parser checks below
 
     if text.startswith("{"):
         data = json.loads(text)
@@ -113,6 +119,10 @@ def parse_esp32_line(
             roll_deg, pitch_deg, yaw_deg = _complementary_filter(
                 prev_attitude, gx, gy, gz, ax, ay, az, dt_s
             )
+        arm_val: ArmState = "unknown"
+        if "armed" in data:
+            arm_val = "armed" if bool(data["armed"]) else "disarmed"
+
         return fw, CanonicalIMUSample(
             time_s=t_s,
             gx=gx,
@@ -126,6 +136,7 @@ def parse_esp32_line(
             yaw_deg=yaw_deg,
             source="esp32_mpu6050",
             has_attitude=True,
+            arm_state=arm_val,
         )
 
     if text.startswith("IMU,"):
@@ -194,24 +205,25 @@ def _complementary_filter(
 
 
 class ESP32Adapter(IMUAdapter):
-    """Read-only Custom ESP32 + MPU6050 adapter over USB Serial or Wi-Fi TCP stream."""
+    """Read-only Custom Serial / ESP32 MPU6050 adapter over USB Serial or Wi-Fi TCP stream."""
 
-    protocol_name = "ESP32 MPU6050 Stream"
+    protocol_name = "Custom Serial IMU Stream"
     readonly = True
 
     def __init__(
         self,
         connection_type: str = "usb",
         port: str = "",
-        baudrate: int = 115200,
+        baudrate: int | str = "auto",
         wifi_host: str = "192.168.4.1",
         wifi_port: int = 8765,
-        selected_firmware: str = "custom_esp32",
+        selected_firmware: str = "custom_serial",
     ) -> None:
         super().__init__()
         self.connection_type = connection_type
         self.port = port
-        self.baudrate = int(baudrate)
+        self.baudrate_spec: int | str = baudrate
+        self.baudrate: int = 115200 if str(baudrate).lower() == "auto" else int(baudrate)
         self.wifi_host = wifi_host
         self.wifi_port = int(wifi_port)
         self.selected_firmware = selected_firmware
@@ -220,6 +232,7 @@ class ESP32Adapter(IMUAdapter):
         self._rx_buf = bytearray()
         self._last_t = time.monotonic()
         self._att = (0.0, 0.0, 0.0)
+        self._arm_state: ArmState = "unknown"
 
     def _readline(self, timeout_s: float = 0.5) -> str | None:
         deadline = time.monotonic() + timeout_s
@@ -248,32 +261,53 @@ class ESP32Adapter(IMUAdapter):
         try:
             if self.connection_type == "usb":
                 if serial is None:
-                    msg = "pyserial is not installed on the server. Use Browser Web Serial API for USB devices."
+                    msg = "pyserial is not installed on the server. Select USB port directly in the browser."
                     return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, endpoint, msg, [msg])
                 if not self.port:
-                    msg = "No USB serial port specified for Custom ESP32."
+                    msg = "No USB serial port specified for Custom Serial."
                     return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, endpoint, msg, [msg])
-                self._serial = serial.Serial(self.port, baudrate=self.baudrate, timeout=0.25)
-                self._serial.write(b"HELLO?\n")
+                candidates = (
+                    list(VALID_SETUP_MATRIX.get("custom_serial", {}).get("candidate_bauds", [115200, 921600, 57600, 9600]))
+                    if str(self.baudrate_spec).lower() == "auto"
+                    else [int(self.baudrate_spec)]
+                )
+                detected: str | None = None
+                for baud in candidates:
+                    self.baudrate = int(baud)
+                    self._rx_buf.clear()
+                    self._serial = serial.Serial(self.port, baudrate=self.baudrate, timeout=0.25)
+                    self._serial.write(b"HELLO?\n")
+                    for _ in range(6 if len(candidates) > 1 else 10):
+                        line = self._readline(timeout_s=0.25)
+                        if line is None:
+                            continue
+                        fw, sample = parse_esp32_line(line, self._att, 0.02)
+                        if fw is not None:
+                            detected = fw
+                            if sample is not None:
+                                self._att = (sample.roll_deg, sample.pitch_deg, sample.yaw_deg)
+                            break
+                    if detected is not None:
+                        break
+                    self.disconnect()
             elif self.connection_type == "wifi":
                 self._sock = socket.create_connection((self.wifi_host, self.wifi_port), timeout=2.0)
                 self._sock.settimeout(0.25)
                 self._sock.sendall(b"HELLO?\n")
+                detected = None
+                for _ in range(10):
+                    line = self._readline(timeout_s=0.3)
+                    if line is None:
+                        continue
+                    fw, sample = parse_esp32_line(line, self._att, 0.02)
+                    if fw is not None:
+                        detected = fw
+                        if sample is not None:
+                            self._att = (sample.roll_deg, sample.pitch_deg, sample.yaw_deg)
+                        break
             else:
-                msg = f"Unsupported ESP32 connection type '{self.connection_type}'."
+                msg = f"Unsupported Custom Serial connection type '{self.connection_type}'."
                 return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, endpoint, msg, [msg])
-
-            detected: str | None = None
-            for _ in range(10):
-                line = self._readline(timeout_s=0.3)
-                if line is None:
-                    continue
-                fw, sample = parse_esp32_line(line, self._att, 0.02)
-                if fw is not None:
-                    detected = fw
-                    if sample is not None:
-                        self._att = (sample.roll_deg, sample.pitch_deg, sample.yaw_deg)
-                    break
 
             self.detected_firmware = detected
             matched, msg = detect_firmware_mismatch(self.selected_firmware, detected)
@@ -291,7 +325,7 @@ class ESP32Adapter(IMUAdapter):
                 blocked=False,
                 protocol=self.protocol_name,
                 port_or_endpoint=endpoint,
-                details=f"ESP32 MPU6050 connected via {self.connection_type.upper()} ({endpoint})",
+                details=f"Custom Serial connected via {self.connection_type.upper()} ({endpoint} @ {self.baudrate} baud)",
             )
         except Exception as exc:
             self.disconnect()
@@ -308,9 +342,18 @@ class ESP32Adapter(IMUAdapter):
         dt = max(0.002, min(0.2, now - self._last_t))
         self._last_t = now
         try:
+            stripped = line.strip()
+            if stripped.upper().startswith("ARMED:"):
+                v = stripped.split(":", 1)[1].strip().upper()
+                self._arm_state = "armed" if v in ("1", "TRUE", "ARMED") else ("disarmed" if v in ("0", "FALSE", "DISARMED") else "unknown")
+                return None
             _, sample = parse_esp32_line(line, self._att, dt)
             if sample is not None:
                 self._att = (sample.roll_deg, sample.pitch_deg, sample.yaw_deg)
+                if sample.arm_state != "unknown":
+                    self._arm_state = sample.arm_state
+                else:
+                    sample.arm_state = self._arm_state
             return sample
         except Exception:
             return None

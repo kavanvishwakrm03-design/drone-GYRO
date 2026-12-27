@@ -44,9 +44,12 @@ from gyrocheck.live_diagnostics import (
     evaluate_guided_tilt,
 )
 from gyrocheck.models import (
+    ArmState,
+    BAUDRATE_OPTIONS,
     BOARD_LABELS,
     CONNECTION_LABELS,
     CanonicalIMUSample,
+    DRONE_TYPE_LABELS,
     DroneSetupRequest,
     FIRMWARE_LABELS,
     LiveSessionSummary,
@@ -87,6 +90,7 @@ def is_vercel_env() -> bool:
 class SimControlRequest(BaseModel):
     motion_mode: str | None = None
     fault_mode: str | None = None
+    arm_mode: ArmState | None = None
     target_roll_deg: float = 0.0
     target_pitch_deg: float = 0.0
     target_yaw_deg: float = 0.0
@@ -131,6 +135,8 @@ class AppRuntimeState:
             firmware=self.setup.firmware,
             board=self.setup.board,
             connection=self.setup.connection,
+            company_name=self.setup.company_name,
+            drone_type=self.setup.drone_type,
         )
         self.guided_capture_active: bool = False
         self.guided_capture_samples: list[CanonicalIMUSample] = []
@@ -152,6 +158,8 @@ class AppRuntimeState:
             firmware=self.setup.firmware,
             board=self.setup.board,
             connection=self.setup.connection,
+            company_name=self.setup.company_name,
+            drone_type=self.setup.drone_type,
             detected_firmware=self.detected_firmware,
         )
 
@@ -210,7 +218,9 @@ def api_get_setup() -> dict[str, Any]:
     return {
         "setup": state.setup.model_dump(),
         "valid_matrix": VALID_SETUP_MATRIX,
+        "baudrate_options": BAUDRATE_OPTIONS,
         "labels": {
+            "drone_type": DRONE_TYPE_LABELS,
             "firmware": FIRMWARE_LABELS,
             "board": BOARD_LABELS,
             "connection": CONNECTION_LABELS,
@@ -233,6 +243,8 @@ def api_save_setup(setup: DroneSetupRequest) -> dict[str, Any]:
     # Do not write files on server; return validated config for browser localStorage persistence.
     state.setup = setup
     state.live_summary.drone_name = setup.drone_name
+    state.live_summary.company_name = setup.company_name
+    state.live_summary.drone_type = setup.drone_type
     return {
         "ok": True,
         "message": msg,
@@ -317,11 +329,11 @@ def api_live_connect(req: LiveConnectRequest) -> dict[str, Any]:
             simulated_firmware_override=setup.simulated_firmware_override,
             rate_hz=50.0,
         )
-    elif setup.firmware == "betaflight":
+    elif setup.firmware in ("betaflight", "inav"):
         adapter = BetaflightMSPAdapter(
             port=setup.port,
             baudrate=setup.baudrate,
-            selected_firmware="betaflight",
+            selected_firmware=setup.firmware,
         )
     elif setup.firmware in ("ardupilot", "px4"):
         adapter = MAVLinkAdapter(
@@ -329,14 +341,14 @@ def api_live_connect(req: LiveConnectRequest) -> dict[str, Any]:
             baudrate=setup.baudrate,
             selected_firmware=setup.firmware,
         )
-    elif setup.firmware == "custom_esp32":
+    elif setup.firmware in ("custom_serial", "custom_esp32"):
         adapter = ESP32Adapter(
             connection_type=setup.connection,
             port=setup.port,
             baudrate=setup.baudrate,
             wifi_host=setup.wifi_host,
             wifi_port=setup.wifi_port,
-            selected_firmware="custom_esp32",
+            selected_firmware=setup.firmware,
         )
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported firmware '{setup.firmware}'.")
@@ -386,6 +398,8 @@ def api_sim_control(req: SimControlRequest) -> dict[str, Any]:
         if req.fault_mode != "disconnect":
             state.last_sample_wall_t = time.monotonic()
             state.disconnect_notified = False
+    if req.arm_mode is not None:
+        state.adapter.set_arm_mode(req.arm_mode)
     return {"ok": True}
 
 

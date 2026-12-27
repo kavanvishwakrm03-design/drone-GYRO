@@ -4,28 +4,37 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Drone GyroCheck AI - Intelligent IMU Diagnostics</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600;700&family=Manrope:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <button type="button" class="brand brand-home-btn" id="brandHomeLink" title="Go to Home">
       <div class="brand-badge">GC</div>
-      <div>
+      <div class="brand-text">
         <h1>Drone GyroCheck AI</h1>
-        <p class="subtitle">Intelligent IMU Diagnostics &amp; Vibration Monitoring System</p>
+        <p class="subtitle">Intelligent IMU Diagnostics &amp; Vibration Monitoring</p>
       </div>
-    </div>
-    <div class="topbar-meta">
-      <span class="pill pill-env" id="envBadge">Mode: Detecting...</span>
-      <span class="pill pill-safety" id="safetyBadge">READ-ONLY: Motors &amp; Arming Disabled</span>
-      <span class="pill pill-rig" id="rigBadge" title="MotorizedRigInterface stub">Motorized Rig: Stub Only</span>
-      <button class="btn btn-ghost btn-sm" id="btnNavHome">Home</button>
-      <button class="btn btn-ghost btn-sm" id="btnOpenSetup">Drone Setup</button>
-    </div>
+    </button>
+
+    <nav class="topbar-actions">
+      <button type="button" class="safety-status-btn safety-red" id="btnSafetyStatus" title="Click to view or confirm safety checks">
+        <span class="safety-dot"></span>
+        <span id="safetyStatusText">Safety: Red — Not Connected</span>
+      </button>
+
+      <div class="nav-pill-group">
+        <button type="button" class="btn btn-ghost btn-sm" id="btnNavHome" data-nav-home>Home</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnNewTest">New Test</button>
+        <button type="button" class="btn btn-dark btn-sm" id="btnOpenSetup">Drone Setup</button>
+      </div>
+    </nav>
   </header>
 
   <div class="disclaimer-strip">
-    <strong>Diagnostic Aid Notice:</strong> This tool is a diagnostic and maintenance decision-support aid only and does <strong>not</strong> constitute an airworthiness certificate.
+    <strong>Safety &amp; Diagnostic Notice:</strong> <strong>Check motors are disarmed</strong> before inspection. Read-only diagnostics only (never arms or drives motors); this aid is <strong>not</strong> an airworthiness certificate.
   </div>
 
   <!-- Global Disconnect Red Alert -->
@@ -41,83 +50,119 @@
   <main class="container">
     <!-- HOME VIEW -->
     <section id="viewHome" class="view active">
-      <div class="home-hero">
-        <h2>Select Diagnostic Workflow</h2>
-        <p>Connect directly via browser Web Serial (USB), run the interactive 3D simulator, or upload CSV telemetry for spectral &amp; AI vibration analysis.</p>
+      <div class="home-hero fade-up">
+        <span class="eyebrow">READ-ONLY FLIGHT CONTROLLER &amp; IMU SUITE</span>
+        <h2>Verify every sensor axis before every flight.</h2>
+        <p>Connect directly via USB for live 3D orientation and directional checks, run the built-in 3D simulator, or analyze CSV vibration logs with spectral &amp; AI diagnostics.</p>
       </div>
-      <div class="home-grid">
-        <button class="home-card" id="cardLiveTest" data-nav="live">
-          <div class="card-icon">🛸</div>
+
+      <div class="home-grid fade-up">
+        <button type="button" class="home-card" id="cardLiveTest" data-nav="live">
+          <div class="card-top">
+            <span class="card-tag tag-blue">Hardware</span>
+            <span class="card-icon">🛸</span>
+          </div>
           <h3>Live Test</h3>
-          <p>Read-only Web Serial (USB) for Betaflight MSP, ArduPilot/PX4 MAVLink, &amp; ESP32 USB, plus local ESP32 Wi-Fi mode. Real-time 3D drone, calibration, guided tilt, and angle tests.</p>
-          <span class="card-cta">Open Live Test →</span>
+          <p>Read-only USB diagnostics for ArduPilot, PX4, Betaflight, INAV, and Custom Serial controllers. Interactive 3D aircraft, calibration, guided tilt, and angle hold tests.</p>
+          <span class="card-cta cta-blue">Open Live Test <span class="cta-arrow">→</span></span>
         </button>
 
-        <button class="home-card" id="cardUploadCsv" data-nav="csv">
-          <div class="card-icon">📊</div>
+        <button type="button" class="home-card" id="cardUploadCsv" data-nav="csv">
+          <div class="card-top">
+            <span class="card-tag tag-amber">Spectral + AI</span>
+            <span class="card-icon">📊</span>
+          </div>
           <h3>Upload CSV</h3>
-          <p>Server-side FastAPI analysis of <code>time_s, gx, gy, gz, ax, ay, az</code> with filtering, FFT/PSD/spectrogram, rotor 1X &amp; BPF markers, Isolation Forest, and PDF reports.</p>
-          <span class="card-cta">Open CSV Analysis →</span>
+          <p>Analyze <code>time_s, gx, gy, gz, ax, ay, az</code> vibration logs with conditioning, FFT/PSD/spectrogram, rotor 1X &amp; blade-pass markers, Isolation Forest, and PDF reports.</p>
+          <span class="card-cta cta-amber">Open CSV Analysis <span class="cta-arrow">→</span></span>
         </button>
 
-        <button class="home-card" id="cardSimulator" data-nav="simulator">
-          <div class="card-icon">🧪</div>
+        <button type="button" class="home-card" id="cardSimulator" data-nav="simulator">
+          <div class="card-top">
+            <span class="card-tag tag-ink">Virtual</span>
+            <span class="card-icon">🧪</span>
+          </div>
           <h3>Simulator</h3>
-          <p>Test the full live 3D diagnostic workflow without hardware. Inject wrong-direction, frozen, drift, noise, firmware mismatch, or disconnect faults.</p>
-          <span class="card-cta">Launch Simulator →</span>
+          <p>Practice every calibration, tilt, angle-hold, and safety workflow with any of the 12 airframes—no physical drone required. Inject axis faults or arming checks anytime.</p>
+          <span class="card-cta cta-ink">Launch Simulator <span class="cta-arrow">→</span></span>
         </button>
       </div>
 
-      <div class="panel setup-summary-bar">
-        <div>
-          <strong>Saved Drone Profile (Browser):</strong>
-          <span id="homeSetupSummary">Loading...</span>
+      <!-- SAVED DRONE PROFILES PANEL -->
+      <div class="panel fade-up">
+        <div class="panel-title-row">
+          <div>
+            <h3>Company &amp; Saved Drone Profiles</h3>
+            <p class="muted" id="homeSetupSummary">Loading active drone profile...</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddProfile">+ Add Drone</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnEditActiveProfile">Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnDeleteActiveProfile">Delete</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnExportProfiles">Export</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnImportProfiles">Import</button>
+            <input type="file" id="profilesImportInput" accept=".json,application/json" class="hidden" />
+          </div>
         </div>
-        <button class="btn btn-secondary btn-sm" id="btnHomeChangeSetup">Configure Drone Setup</button>
+        <div id="profilesList" class="profiles-grid"></div>
       </div>
 
-      <div class="panel">
-        <div class="panel-title-row">
-          <h3>Recent Diagnostics History (Stored in Browser)</h3>
-          <button class="btn btn-ghost btn-sm" id="btnClearHistory">Clear History</button>
+      <div class="home-bottom-grid fade-up">
+        <!-- RIG PANEL -->
+        <div class="panel rig-panel">
+          <div class="panel-title-row">
+            <h3>Rig</h3>
+            <span class="badge badge-grey">Not yet supported</span>
+          </div>
+          <p class="muted">Automated motorized gimbal &amp; spin-rig control is <strong>Not yet supported</strong> in this release. Drone GyroCheck AI remains strictly read-only with motor interlocks locked.</p>
         </div>
-        <div id="historyList" class="history-list">
-          <p class="muted">No diagnostics recorded yet in this browser. Run a CSV analysis or Live/Simulator test to save history locally.</p>
+
+        <!-- DIAGNOSTICS HISTORY -->
+        <div class="panel">
+          <div class="panel-title-row">
+            <h3>Recent Diagnostics History</h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnClearHistory">Clear History</button>
+          </div>
+          <div id="historyList" class="history-list">
+            <p class="muted">No diagnostics recorded yet. Run a CSV analysis, Live Test, or Simulator session to save results.</p>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- LIVE TEST / SIMULATOR VIEW -->
     <section id="viewLive" class="view">
-      <div class="section-header">
+      <div class="section-header fade-up">
         <div>
           <h2 id="liveViewTitle">Live IMU Test</h2>
           <p id="liveConnectionStatus" class="muted">Disconnected</p>
         </div>
         <div class="btn-row">
-          <div id="liveTransportWrap">
-            <select id="liveTransportSelect" title="Connection Transport">
-              <option value="webserial">Browser Web Serial (USB)</option>
-              <option value="local_ws">Local Backend (USB / ESP32 Wi-Fi)</option>
+          <button type="button" class="btn btn-ghost btn-sm" data-nav-home>← Home</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-new-test>New Test</button>
+          <div id="liveTransportWrap" class="hidden">
+            <select id="liveTransportSelect" title="Connection Method">
+              <option value="webserial">USB Port Picker</option>
+              <option value="local_ws">Local Serial / ESP32 Wi-Fi</option>
             </select>
           </div>
-          <button class="btn btn-primary" id="btnLiveConnect">Connect</button>
-          <button class="btn btn-secondary hidden" id="btnLiveDisconnect">Disconnect</button>
-          <button class="btn btn-accent" id="btnDownloadLivePdf">Download PDF Report</button>
+          <button type="button" class="btn btn-primary" id="btnLiveConnect">Connect</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnLiveDisconnect">Disconnect</button>
+          <button type="button" class="btn btn-accent" id="btnDownloadLivePdf">Download PDF Report</button>
         </div>
       </div>
 
       <div id="webSerialNotice" class="alert-banner alert-warn hidden"></div>
 
       <!-- Simulator Fault & Motion Injection Controls -->
-      <div id="simControlsPanel" class="panel sim-panel hidden">
+      <div id="simControlsPanel" class="panel sim-panel hidden fade-up">
         <div class="panel-title-row">
           <h3>Simulator Controls &amp; Fault Injection</h3>
-          <span class="muted">Runs 50 Hz FRD kinematics directly in browser</span>
+          <span class="muted">Live 50 Hz FRD kinematics</span>
         </div>
         <div class="sim-controls-grid">
           <div>
-            <label>Simulated Motion</label>
+            <label for="simMotionSelect">Commanded Motion</label>
             <select id="simMotionSelect">
               <option value="still">Still &amp; Level</option>
               <option value="guided_front">Tilt Front (Nose Down)</option>
@@ -126,11 +171,11 @@
               <option value="guided_right">Tilt Right (Right Wing Down)</option>
               <option value="guided_cw">Yaw Clockwise</option>
               <option value="guided_ccw">Yaw Anticlockwise</option>
-              <option value="manual_pose">Manual Pose Target</option>
+              <option value="manual_pose">Manual Roll / Pitch / Yaw</option>
             </select>
           </div>
           <div>
-            <label>Inject Sensor Fault</label>
+            <label for="simFaultSelect">Inject Sensor Fault</label>
             <select id="simFaultSelect">
               <option value="none">None (Healthy IMU)</option>
               <option value="wrong_direction">Wrong Direction (Inverted)</option>
@@ -142,6 +187,14 @@
             </select>
           </div>
           <div>
+            <label for="simArmSelect">Simulated Arm State</label>
+            <select id="simArmSelect">
+              <option value="disarmed">Disarmed (Safe to Confirm)</option>
+              <option value="armed">Armed (Forces Safety Red)</option>
+              <option value="unknown">Unreadable Arm State (User Confirm Only)</option>
+            </select>
+          </div>
+          <div>
             <label>Manual Roll / Pitch / Yaw (deg)</label>
             <div class="triple-inputs">
               <input type="number" id="simPoseRoll" value="0" step="5" min="-60" max="60" title="Roll deg" />
@@ -150,51 +203,73 @@
             </div>
           </div>
           <div>
-            <label>Firmware Mismatch Test</label>
+            <label for="simFwOverride">Firmware Mismatch Test</label>
             <select id="simFwOverride">
               <option value="">Match Selected Firmware</option>
               <option value="ardupilot">Pretend Target is ArduPilot</option>
               <option value="px4">Pretend Target is PX4</option>
               <option value="betaflight">Pretend Target is Betaflight</option>
-              <option value="custom_esp32">Pretend Target is Custom ESP32</option>
+              <option value="inav">Pretend Target is INAV</option>
+              <option value="custom_serial">Pretend Target is Custom Serial</option>
             </select>
           </div>
         </div>
       </div>
 
-      <div class="live-grid">
+      <div class="live-grid fade-up">
         <!-- Left Column: 3D Drone & Live Readouts -->
-        <div class="panel">
-          <div class="panel-title-row">
-            <h3>3D Drone Attitude &amp; Live Sensors</h3>
-            <span class="badge badge-grey" id="wsLiveIndicator">Stream Idle</span>
-          </div>
-          <canvas id="drone3dCanvas" width="520" height="300" class="drone-canvas"></canvas>
+        <div class="live-left-col">
+          <div class="panel">
+            <div class="panel-title-row">
+              <div>
+                <h3>3D Aircraft View</h3>
+                <span class="muted small-hint">Drag 360° · Scroll to zoom · Shift+Arrows to rotate</span>
+              </div>
+              <div class="btn-row">
+                <span class="badge badge-grey" id="wsLiveIndicator">Idle</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnReset3dView">Reset View</button>
+              </div>
+            </div>
+            <canvas id="drone3dCanvas" width="560" height="320" class="drone-canvas"></canvas>
 
-          <div class="readout-grid">
-            <div class="readout-card">
-              <span class="lbl">Roll</span>
-              <strong id="valRoll">0.0°</strong>
+            <div class="readout-grid">
+              <div class="readout-card">
+                <span class="lbl">Roll</span>
+                <strong id="valRoll">0.0°</strong>
+              </div>
+              <div class="readout-card">
+                <span class="lbl">Pitch</span>
+                <strong id="valPitch">0.0°</strong>
+              </div>
+              <div class="readout-card">
+                <span class="lbl">Yaw</span>
+                <strong id="valYaw">0.0°</strong>
+              </div>
+              <div class="readout-card">
+                <span class="lbl">Arm State</span>
+                <strong id="valArmState">Unknown</strong>
+              </div>
+              <div class="readout-card readout-wide">
+                <span class="lbl">Gyro (gx, gy, gz) deg/s</span>
+                <strong id="valGyro">0.0, 0.0, 0.0</strong>
+              </div>
+              <div class="readout-card readout-wide">
+                <span class="lbl">Accel (ax, ay, az) m/s²</span>
+                <strong id="valAccel">0.00, 0.00, -9.81</strong>
+              </div>
             </div>
-            <div class="readout-card">
-              <span class="lbl">Pitch</span>
-              <strong id="valPitch">0.0°</strong>
-            </div>
-            <div class="readout-card">
-              <span class="lbl">Yaw</span>
-              <strong id="valYaw">0.0°</strong>
-            </div>
-            <div class="readout-card">
-              <span class="lbl">Gyro (gx, gy, gz) deg/s</span>
-              <strong id="valGyro">0.0, 0.0, 0.0</strong>
-            </div>
-            <div class="readout-card">
-              <span class="lbl">Accel (ax, ay, az) m/s²</span>
-              <strong id="valAccel">0.00, 0.00, -9.81</strong>
-            </div>
+
+            <canvas id="liveSparkCanvas" width="560" height="165" class="spark-canvas"></canvas>
           </div>
 
-          <canvas id="liveSparkCanvas" width="520" height="170" class="spark-canvas"></canvas>
+          <!-- RIG PANEL IN LIVE VIEW -->
+          <div class="panel rig-panel">
+            <div class="panel-title-row">
+              <h3>Rig</h3>
+              <span class="badge badge-grey">Not yet supported</span>
+            </div>
+            <p class="muted">External motorized test rig integration is <strong>Not yet supported</strong>. GyroCheck remains read-only.</p>
+          </div>
         </div>
 
         <!-- Right Column: Calibration, Guided Tilt, Angle Test -->
@@ -203,7 +278,7 @@
           <div class="panel">
             <div class="panel-title-row">
               <h3>1. Calibrate Still &amp; Level</h3>
-              <button class="btn btn-primary btn-sm" id="btnCalibrate">Calibrate Still &amp; Level</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnCalibrate">Calibrate Still &amp; Level</button>
             </div>
             <div class="sensor-pair">
               <div class="sensor-box" id="calGyroBox">
@@ -234,18 +309,18 @@
                 <p id="guidedStepHint" class="muted">Tilt smoothly for ~2 seconds then evaluate.</p>
               </div>
               <div class="btn-col">
-                <button class="btn btn-primary btn-sm" id="btnStartTiltStep">Start Step</button>
-                <button class="btn btn-secondary btn-sm" id="btnEvalTiltStep" disabled>Evaluate Step</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnStartTiltStep">Start Step</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnEvalTiltStep" disabled>Evaluate Step</button>
               </div>
             </div>
 
             <div class="tilt-directions">
-              <button class="dir-btn active" data-dir="front">↑ Front</button>
-              <button class="dir-btn" data-dir="back">↓ Back</button>
-              <button class="dir-btn" data-dir="left">← Left</button>
-              <button class="dir-btn" data-dir="right">→ Right</button>
-              <button class="dir-btn" data-dir="cw">↻ Clockwise</button>
-              <button class="dir-btn" data-dir="ccw">↺ Anticlockwise</button>
+              <button type="button" class="dir-btn active" data-dir="front">↑ Front</button>
+              <button type="button" class="dir-btn" data-dir="back">↓ Back</button>
+              <button type="button" class="dir-btn" data-dir="left">← Left</button>
+              <button type="button" class="dir-btn" data-dir="right">→ Right</button>
+              <button type="button" class="dir-btn" data-dir="cw">↻ Clockwise</button>
+              <button type="button" class="dir-btn" data-dir="ccw">↺ Anticlockwise</button>
             </div>
 
             <div class="sensor-pair">
@@ -269,7 +344,7 @@
             </div>
             <div class="angle-form">
               <div>
-                <label>Axis</label>
+                <label for="angleAxis">Axis</label>
                 <select id="angleAxis">
                   <option value="roll">Roll</option>
                   <option value="pitch">Pitch</option>
@@ -277,16 +352,16 @@
                 </select>
               </div>
               <div>
-                <label>Target Angle (°)</label>
+                <label for="angleTarget">Target Angle (°)</label>
                 <input type="number" id="angleTarget" value="25" min="-180" max="180" step="1" />
               </div>
               <div>
-                <label>Tolerance (±°)</label>
+                <label for="angleTolerance">Tolerance (±°)</label>
                 <input type="number" id="angleTolerance" value="3.0" min="0.5" max="20" step="0.5" />
               </div>
               <div class="angle-btns">
-                <button class="btn btn-primary btn-sm" id="btnStartAngleTest">Start 2s Hold Test</button>
-                <button class="btn btn-secondary btn-sm" id="btnFinishAngleTest" disabled>Finish / Check</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnStartAngleTest">Start 2s Hold Test</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnFinishAngleTest" disabled>Finish / Check</button>
               </div>
             </div>
 
@@ -317,25 +392,27 @@
 
     <!-- CSV ANALYSIS VIEW -->
     <section id="viewCsv" class="view">
-      <div class="section-header">
+      <div class="section-header fade-up">
         <div>
           <h2>CSV Vibration &amp; IMU Diagnostics</h2>
           <p class="muted">Columns: <code>time_s, gx, gy, gz</code> (deg/s), <code>ax, ay, az</code> (m/s²)</p>
         </div>
         <div class="btn-row">
-          <button class="btn btn-accent hidden" id="btnDownloadCsvPdf">Download PDF Report</button>
-          <button class="btn btn-secondary" id="btnToggleThresholds">Edit Thresholds</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-nav-home>← Home</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-new-test>New Test</button>
+          <button type="button" class="btn btn-accent hidden" id="btnDownloadCsvPdf">Download PDF Report</button>
+          <button type="button" class="btn btn-secondary" id="btnToggleThresholds">Edit Thresholds</button>
         </div>
       </div>
 
-      <div class="panel csv-controls-panel">
+      <div class="panel csv-controls-panel fade-up">
         <div class="csv-input-grid">
           <div>
-            <label>Upload Telemetry CSV</label>
+            <label for="csvFileInput">Upload Telemetry CSV</label>
             <input type="file" id="csvFileInput" accept=".csv" />
           </div>
           <div>
-            <label>Or Select Labelled Sample</label>
+            <label for="csvSampleSelect">Or Select Labelled Sample</label>
             <select id="csvSampleSelect">
               <option value="healthy">Healthy (Nominal Hover)</option>
               <option value="propeller_imbalance">Propeller Imbalance</option>
@@ -346,23 +423,23 @@
             </select>
           </div>
           <div>
-            <label>Sample Logging Rate</label>
+            <label for="csvSampleFs">Sample Logging Rate</label>
             <select id="csvSampleFs">
               <option value="1000">1000 Hz (Standard)</option>
               <option value="150">150 Hz (Low-Rate / Nyquist Demo)</option>
             </select>
           </div>
           <div>
-            <label>Motor RPM (Optional)</label>
+            <label for="csvRpm">Motor RPM (Optional)</label>
             <input type="number" id="csvRpm" value="6000" min="0" step="100" placeholder="0 = unknown" />
           </div>
           <div>
-            <label>Blade Count (Optional)</label>
+            <label for="csvBlades">Blade Count (Optional)</label>
             <input type="number" id="csvBlades" value="3" min="0" max="12" step="1" placeholder="0 = unknown" />
           </div>
           <div class="csv-run-col">
-            <button class="btn btn-primary" id="btnAnalyzeCsv">Analyze CSV</button>
-            <button class="btn btn-secondary btn-sm" id="btnAnalyzeSample">Run Sample</button>
+            <button type="button" class="btn btn-primary" id="btnAnalyzeCsv">Analyze CSV</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAnalyzeSample">Run Sample</button>
           </div>
         </div>
       </div>
@@ -370,15 +447,15 @@
       <!-- Editable thresholds panel -->
       <div id="thresholdsEditorPanel" class="panel hidden">
         <div class="panel-title-row">
-          <h3>Editable Thresholds (Saved in Browser + Local YAML)</h3>
-          <button class="btn btn-primary btn-sm" id="btnSaveThresholds">Save Thresholds</button>
+          <h3>Diagnostic Thresholds</h3>
+          <button type="button" class="btn btn-primary btn-sm" id="btnSaveThresholds">Save Thresholds</button>
         </div>
         <textarea id="thresholdsYamlText" class="yaml-editor"></textarea>
         <p id="thresholdsSaveStatus" class="muted"></p>
       </div>
 
       <!-- CSV Results Container -->
-      <div id="csvResultsArea" class="hidden">
+      <div id="csvResultsArea" class="hidden fade-up">
         <div id="csvVerdictBox" class="verdict-card">
           <div class="verdict-meta" id="csvVerdictMeta">VERDICT</div>
           <div class="verdict-title" id="csvVerdictTitle">Normal</div>
@@ -409,10 +486,10 @@
 
         <div class="panel">
           <div class="tabs-bar">
-            <button class="tab-btn active" data-tab="spectrum">FFT / PSD &amp; Mechanical Markers</button>
-            <button class="tab-btn" data-tab="time">Time Series (Conditioned / Raw)</button>
-            <button class="tab-btn" data-tab="spec">Spectrogram &amp; Per-Axis Metrics</button>
-            <button class="tab-btn" data-tab="ai">Isolation Forest &amp; Feature Drivers</button>
+            <button type="button" class="tab-btn active" data-tab="spectrum">FFT / PSD &amp; Mechanical Markers</button>
+            <button type="button" class="tab-btn" data-tab="time">Time Series (Conditioned / Raw)</button>
+            <button type="button" class="tab-btn" data-tab="spec">Spectrogram &amp; Per-Axis Metrics</button>
+            <button type="button" class="tab-btn" data-tab="ai">Isolation Forest &amp; Feature Drivers</button>
           </div>
 
           <div id="tabSpectrum" class="tab-pane active">
@@ -470,42 +547,47 @@
     </section>
   </main>
 
-  <!-- DRONE SETUP MODAL -->
+  <!-- DRONE PROFILE & SETUP MODAL -->
   <div id="setupModal" class="modal hidden">
     <div class="modal-card">
       <div class="panel-title-row">
-        <h2>Drone Setup &amp; Hardware Protocol</h2>
-        <button class="btn btn-ghost btn-sm" id="btnCloseSetup">✕</button>
+        <div>
+          <h2 id="setupModalTitle">Drone Profile &amp; Setup</h2>
+          <p class="muted">Only working firmware, board, and airframe combinations are shown.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSetup">✕</button>
       </div>
 
       <div class="setup-form-grid">
         <div>
-          <label>Drone Name (Used in PDF Filename)</label>
+          <label for="setupCompanyName">Company Name</label>
+          <input type="text" id="setupCompanyName" placeholder="e.g., AeroLabs Robotics" />
+        </div>
+        <div>
+          <label for="setupDroneName">Drone Name</label>
           <input type="text" id="setupDroneName" value="MyQuad-01" />
         </div>
         <div>
-          <label>Firmware</label>
+          <label for="setupFirmware">Firmware</label>
           <select id="setupFirmware">
             <option value="ardupilot">ArduPilot (MAVLink)</option>
             <option value="px4">PX4 (MAVLink)</option>
             <option value="betaflight">Betaflight (MSP)</option>
-            <option value="custom_esp32">Custom ESP32</option>
+            <option value="inav">INAV (MSP)</option>
+            <option value="custom_serial">Custom Serial</option>
           </select>
         </div>
         <div>
-          <label>Board</label>
-          <select id="setupBoard">
-            <option value="stm32">STM32</option>
-            <option value="esp32">ESP32</option>
-            <option value="other">Other</option>
-          </select>
+          <label for="setupDroneType">Drone Type</label>
+          <select id="setupDroneType"></select>
         </div>
         <div>
-          <label>Connection</label>
-          <select id="setupConnection">
-            <option value="usb">USB Serial (Web Serial / Local)</option>
-            <option value="wifi">Wi-Fi (Custom ESP32 local only)</option>
-          </select>
+          <label for="setupBoard">Board</label>
+          <select id="setupBoard"></select>
+        </div>
+        <div>
+          <label for="setupConnection">Connection</label>
+          <select id="setupConnection"></select>
         </div>
 
         <div id="wifiDisabledOnlineBanner" class="alert-banner alert-warn full-span hidden"></div>
@@ -513,29 +595,43 @@
         <div id="setupUsbBlock" class="full-span">
           <div class="usb-row">
             <div style="flex:1" id="setupServerPortWrap">
-              <label>Local USB Port (Local Mode Only)</label>
+              <label for="setupPortSelect">Detected USB Port (Localhost Only)</label>
               <select id="setupPortSelect"></select>
             </div>
             <div style="flex:1" id="setupManualPortWrap">
-              <label>Manual Port Backup (Local Mode)</label>
-              <input type="text" id="setupPortManual" placeholder="Web Serial picks port in browser" />
+              <label for="setupPortManual">Manual Port (Localhost Only)</label>
+              <input type="text" id="setupPortManual" placeholder="e.g., COM4 or /dev/ttyACM0" />
             </div>
-            <div style="width:120px">
-              <label>Baudrate</label>
-              <input type="number" id="setupBaudrate" value="115200" />
+            <div style="flex:1" id="setupOnlinePortNote" class="online-port-note hidden">
+              USB port is selected via the browser port picker when you click <strong>Connect</strong>.
             </div>
-            <button class="btn btn-secondary btn-sm" id="btnRefreshPorts" style="align-self:end">Refresh</button>
+            <div style="min-width:165px">
+              <label for="setupBaudrate">Baud Rate</label>
+              <select id="setupBaudrate">
+                <option value="auto" selected>Auto (Default)</option>
+                <option value="9600">9600</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="57600">57600</option>
+                <option value="115200">115200</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="500000">500000</option>
+                <option value="921600">921600</option>
+              </select>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshPorts" style="align-self:end">Refresh</button>
           </div>
         </div>
 
         <div id="setupWifiBlock" class="full-span hidden">
           <div class="usb-row">
             <div style="flex:1">
-              <label>ESP32 Wi-Fi IP / Host</label>
+              <label for="setupWifiHost">Device Wi-Fi IP / Host (Localhost Only)</label>
               <input type="text" id="setupWifiHost" value="192.168.4.1" />
             </div>
             <div style="width:140px">
-              <label>TCP Port</label>
+              <label for="setupWifiPort">TCP Port</label>
               <input type="number" id="setupWifiPort" value="8765" />
             </div>
           </div>
@@ -544,19 +640,62 @@
 
       <div id="setupValidationMsg" class="alert-banner alert-danger hidden"></div>
 
-      <!-- ESP32 Sketch & Wiring Drawer -->
+      <!-- Custom Serial / ESP32 Wiring Helper -->
       <div id="esp32DocsBox" class="esp32-box hidden">
         <div class="panel-title-row">
-          <h4>Custom ESP32 + MPU6050 Wiring &amp; Arduino Sketch</h4>
-          <button class="btn btn-secondary btn-sm" id="btnCopySketch">Copy Sketch</button>
+          <h4>Custom Serial (MPU6050) Wiring &amp; Arduino Sketch</h4>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnCopySketch">Copy Sketch</button>
         </div>
         <pre id="esp32WiringText" class="code-box small"></pre>
         <pre id="esp32SketchText" class="code-box"></pre>
       </div>
 
       <div class="modal-footer">
-        <span class="muted">Selection is remembered in your browser.</span>
-        <button class="btn btn-primary" id="btnSaveSetup">Save Drone Setup</button>
+        <span class="muted">Profiles are saved for quick switching.</span>
+        <div class="btn-row">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnCancelSetup">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btnSaveSetup">Save Profile</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SAFETY CONFIRMATION MODAL -->
+  <div id="safetyModal" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="panel-title-row">
+        <div>
+          <h2>Safety Confirmation Status</h2>
+          <p class="muted">Strictly read-only telemetry. Verify hardware is physically safe before testing.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSafety">✕</button>
+      </div>
+
+      <div id="safetyStateBox" class="safety-state-card">
+        <div class="sensor-head">
+          <strong>Live Link &amp; Arm State</strong>
+          <span class="badge badge-red" id="safetyModalColorBadge">RED</span>
+        </div>
+        <p id="safetyStateDescription">Not connected. Connect to a controller or simulator first.</p>
+      </div>
+
+      <div class="safety-checks-stack">
+        <label class="safety-check-row">
+          <input type="checkbox" id="chkPropsOff" />
+          <span><strong>Propellers are removed</strong> (all blades cleared from motors)</span>
+        </label>
+        <label class="safety-check-row">
+          <input type="checkbox" id="chkBatteryOut" />
+          <span><strong>Flight battery is disconnected / removed</strong> (logic USB power only)</span>
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <span class="muted" id="safetyFooterNote">Confirmation resets automatically on disconnect or arming.</span>
+        <div class="btn-row">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnResetSafetyConfirm">Clear</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmSafe" disabled>Confirm Safe (Green)</button>
+        </div>
       </div>
     </div>
   </div>

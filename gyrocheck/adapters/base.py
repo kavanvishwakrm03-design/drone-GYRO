@@ -41,6 +41,11 @@ def detect_firmware_mismatch(selected_firmware: str, detected_firmware: str | No
     if detected_firmware is None:
         return False, "Could not detect target firmware identity. Testing blocked for safety."
 
+    # Allow custom_serial <-> custom_esp32 handshake equivalence
+    custom_aliases = {"custom_serial", "custom_esp32"}
+    if selected_firmware in custom_aliases and detected_firmware in custom_aliases:
+        return True, f"Verified target firmware: {FIRMWARE_LABELS.get(selected_firmware, selected_firmware)}."
+
     if detected_firmware != selected_firmware:
         sel_lbl = FIRMWARE_LABELS.get(selected_firmware, selected_firmware)
         det_lbl = FIRMWARE_LABELS.get(detected_firmware, detected_firmware)

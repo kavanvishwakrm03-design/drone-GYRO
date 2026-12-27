@@ -12,10 +12,11 @@ except ImportError:
     mavutil = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
-from gyrocheck.models import CanonicalIMUSample
+from gyrocheck.models import ArmState, CanonicalIMUSample, VALID_SETUP_MATRIX
 
 GRAVITY = 9.80665
 RAD_TO_DEG = 180.0 / math.pi
+MAV_MODE_FLAG_SAFETY_ARMED = 0x80
 
 # MAV_AUTOPILOT IDs per MAVLink common.xml
 MAV_AUTOPILOT_ARDUPILOTMEGA = 3
@@ -29,6 +30,13 @@ def map_autopilot_to_firmware(autopilot_id: int) -> str:
     if autopilot_id == MAV_AUTOPILOT_PX4:
         return "px4"
     return f"other_mavlink_{autopilot_id}"
+
+
+def decode_heartbeat_arm_state(msg: Any) -> ArmState:
+    """Read MAV_MODE_FLAG_SAFETY_ARMED (0x80) from MAVLink HEARTBEAT.base_mode."""
+    if not hasattr(msg, "base_mode"):
+        return "unknown"
+    return "armed" if (int(msg.base_mode) & MAV_MODE_FLAG_SAFETY_ARMED) else "disarmed"
 
 
 def decode_scaled_imu(msg: Any) -> tuple[float, float, float, float, float, float]:
@@ -90,20 +98,23 @@ class MAVLinkAdapter(IMUAdapter):
     def __init__(
         self,
         port: str,
-        baudrate: int = 115200,
+        baudrate: int | str = "auto",
         selected_firmware: str = "ardupilot",
         heartbeat_timeout_s: float = 2.5,
     ) -> None:
         super().__init__()
         self.port = port
-        self.baudrate = int(baudrate)
+        self.baudrate_spec: int | str = baudrate
+        self.baudrate: int = 115200 if str(baudrate).lower() == "auto" else int(baudrate)
         self.selected_firmware = selected_firmware
         self.heartbeat_timeout_s = float(heartbeat_timeout_s)
         self._conn: Any | None = None
         self._t0 = time.monotonic()
+        self._last_sample_t = self._t0
         self._latest_imu: tuple[float, float, float, float, float, float] | None = None
         self._latest_att: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._has_att = False
+        self._arm_state: ArmState = "unknown"
 
     def _request_readonly_streams(self) -> None:
         """Ask FC for read-only ATTITUDE & SCALED_IMU/HIGHRES_IMU rates (never commands/arms)."""
@@ -146,11 +157,30 @@ class MAVLinkAdapter(IMUAdapter):
             msg = "pymavlink is not installed on the server. Use Browser Web Serial API for USB devices."
             return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, self.port or "none", msg, [msg])
         try:
-            self._conn = mavutil.mavlink_connection(self.port, baud=self.baudrate)
-            hb = self._conn.wait_heartbeat(timeout=self.heartbeat_timeout_s)
+            candidates = (
+                list(VALID_SETUP_MATRIX.get(self.selected_firmware, {}).get("candidate_bauds", [115200, 57600, 921600]))
+                if str(self.baudrate_spec).lower() == "auto"
+                else [int(self.baudrate_spec)]
+            )
+            hb = None
+            per_try_timeout = min(self.heartbeat_timeout_s, 1.2) if len(candidates) > 1 else self.heartbeat_timeout_s
+            last_exc: Exception | None = None
+            for baud in candidates:
+                self.baudrate = int(baud)
+                try:
+                    self._conn = mavutil.mavlink_connection(self.port, baud=self.baudrate)
+                    hb = self._conn.wait_heartbeat(timeout=per_try_timeout)
+                    if hb is not None:
+                        break
+                    self.disconnect()
+                except Exception as exc:
+                    last_exc = exc
+                    self.disconnect()
             if hb is None:
                 self.disconnect()
-                msg = f"No MAVLink HEARTBEAT received on {self.port} within {self.heartbeat_timeout_s:.1f}s."
+                if last_exc is not None:
+                    raise last_exc
+                msg = f"No MAVLink HEARTBEAT received on {self.port}."
                 return FirmwareProbeResult(
                     connected=False,
                     selected_firmware=self.selected_firmware,
@@ -163,6 +193,7 @@ class MAVLinkAdapter(IMUAdapter):
                     errors=[msg],
                 )
             detected = map_autopilot_to_firmware(int(hb.autopilot))
+            self._arm_state = decode_heartbeat_arm_state(hb)
             self.detected_firmware = detected
             matched, msg = detect_firmware_mismatch(self.selected_firmware, detected)
             if not matched:
@@ -179,6 +210,7 @@ class MAVLinkAdapter(IMUAdapter):
                     errors=[msg],
                 )
             self._t0 = time.monotonic()
+            self._last_sample_t = self._t0
             self._request_readonly_streams()
             self._connected = True
             return FirmwareProbeResult(
@@ -189,7 +221,7 @@ class MAVLinkAdapter(IMUAdapter):
                 blocked=False,
                 protocol=self.protocol_name,
                 port_or_endpoint=self.port,
-                details=f"MAVLink connected on {self.port} ({msg})",
+                details=f"MAVLink connected on {self.port} @ {self.baudrate} baud ({msg})",
             )
         except Exception as exc:
             self.disconnect()
@@ -211,15 +243,17 @@ class MAVLinkAdapter(IMUAdapter):
             return None
         try:
             got_new_imu = False
-            for _ in range(12):
+            for _ in range(16):
                 msg = self._conn.recv_match(
-                    type=["HIGHRES_IMU", "SCALED_IMU", "SCALED_IMU2", "RAW_IMU", "ATTITUDE"],
+                    type=["HEARTBEAT", "HIGHRES_IMU", "SCALED_IMU", "SCALED_IMU2", "RAW_IMU", "ATTITUDE"],
                     blocking=False,
                 )
                 if msg is None:
                     break
                 mtype = msg.get_type()
-                if mtype == "HIGHRES_IMU":
+                if mtype == "HEARTBEAT":
+                    self._arm_state = decode_heartbeat_arm_state(msg)
+                elif mtype == "HIGHRES_IMU":
                     self._latest_imu = decode_highres_imu(msg)
                     got_new_imu = True
                 elif mtype in ("SCALED_IMU", "SCALED_IMU2"):
@@ -236,10 +270,26 @@ class MAVLinkAdapter(IMUAdapter):
             if not got_new_imu or self._latest_imu is None:
                 return None
 
+            now_mono = time.monotonic()
+            dt = max(0.002, min(0.2, now_mono - self._last_sample_t))
+            self._last_sample_t = now_mono
             gx, gy, gz, ax, ay, az = self._latest_imu
+            if not self._has_att:
+                r0, p0, y0 = self._latest_att
+                r_g = r0 + gx * dt
+                p_g = p0 + gy * dt
+                y_g = ((y0 + gz * dt + 180.0) % 360.0) - 180.0
+                r_acc = math.degrees(math.atan2(-ay, -az))
+                p_acc = math.degrees(math.atan2(ax, math.sqrt(ay * ay + az * az) + 1e-9))
+                a_mag = math.sqrt(ax * ax + ay * ay + az * az)
+                if 0.6 * GRAVITY <= a_mag <= 1.4 * GRAVITY:
+                    self._latest_att = (0.96 * r_g + 0.04 * r_acc, 0.96 * p_g + 0.04 * p_acc, y_g)
+                else:
+                    self._latest_att = (r_g, p_g, y_g)
+
             roll_deg, pitch_deg, yaw_deg = self._latest_att
             return CanonicalIMUSample(
-                time_s=time.monotonic() - self._t0,
+                time_s=now_mono - self._t0,
                 gx=gx,
                 gy=gy,
                 gz=gz,
@@ -251,6 +301,7 @@ class MAVLinkAdapter(IMUAdapter):
                 yaw_deg=yaw_deg,
                 source=f"mavlink_{self.detected_firmware or self.selected_firmware}",
                 has_attitude=self._has_att,
+                arm_state=self._arm_state,
             )
         except Exception:
             return None

@@ -17,6 +17,7 @@ from gyrocheck.adapters.betaflight import (
     MSP_ATTITUDE,
     MSP_FC_VARIANT,
     MSP_RAW_IMU,
+    MSP_STATUS,
     build_msp_response,
 )
 from gyrocheck.config_loader import PROJECT_ROOT
@@ -145,11 +146,13 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
     if node_bin is None:
         pytest.skip("Node.js binary not found for JS unit test execution.")
 
-    # Generate real binary Betaflight MSP and MAVLink v2 packets in Python to feed JS parsers
+    # Generate real binary Betaflight/INAV MSP and MAVLink v2 packets in Python to feed JS parsers
     msp_bytes = list(
         build_msp_response(MSP_FC_VARIANT, b"BTFL")
         + build_msp_response(MSP_ATTITUDE, struct.pack("<3h", 140, -180, 90))
         + build_msp_response(MSP_RAW_IMU, struct.pack("<9h", 0, 0, 512, 15, -20, 35, 0, 0, 0))
+        + build_msp_response(MSP_STATUS, struct.pack("<HHHI", 250, 0, 1, 1))
+        + build_msp_response(MSP_FC_VARIANT, b"INAV")
     )
 
     mav = mavlink2.MAVLink(None)
@@ -180,10 +183,10 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
     const req = ws.buildMspRequest(102);
     assert.strictEqual(req[0], 0x24);
 
-    // 2. Betaflight MSP decoding
+    // 2. Betaflight & INAV MSP decoding + MSP_STATUS arm bit
     const mspQueue = {json.dumps(msp_bytes)};
     const mspFrames = ws.parseMspFrames(mspQueue);
-    assert.strictEqual(mspFrames.length, 3);
+    assert.strictEqual(mspFrames.length, 5);
     assert.strictEqual(ws.decodeMspFcVariant(mspFrames[0].payload), "betaflight");
     const att = ws.decodeMspAttitude(mspFrames[1].payload);
     assert.strictEqual(att.roll_deg, 14.0);
@@ -193,13 +196,16 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
     assert.strictEqual(raw.gx, 15);
     assert.strictEqual(raw.gy, 20);
     assert(Math.abs(raw.az + 9.80665) < 1e-4);
+    assert.strictEqual(ws.decodeMspStatusArmed(mspFrames[3].payload), "armed");
+    assert.strictEqual(ws.decodeMspFcVariant(mspFrames[4].payload), "inav");
 
-    // 3. MAVLink v2 binary decoding (PX4 heartbeat, SCALED_IMU, ATTITUDE)
+    // 3. MAVLink v2 binary decoding (PX4 heartbeat + arm state, SCALED_IMU, ATTITUDE)
     const mavQueue = {json.dumps(mav_hb_px4 + mav_scaled + mav_att)};
     const mavFrames = ws.parseMavlinkFrames(mavQueue);
     assert.strictEqual(mavFrames.length, 3);
     const hb = ws.decodeMavlinkHeartbeat(mavFrames[0].payload);
     assert.strictEqual(hb.firmware, "px4");
+    assert.strictEqual(hb.arm_state, "disarmed");
     assert.strictEqual(ws.detectFirmwareMismatch("ardupilot", hb.firmware).matched, false);
 
     const sc = ws.decodeMavlinkScaledImu(mavFrames[1].payload);
@@ -251,3 +257,16 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
     proc = subprocess.run([node_bin, "-e", js_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     assert "JS_VERIFICATION_OK" in proc.stdout
+
+
+def test_ui_template_has_clean_design_and_required_controls() -> None:
+    html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    low = html.lower()
+    assert "check motors are disarmed" in low
+    assert "btnSafetyStatus".lower() in low
+    assert "btnNewTest".lower() in low
+    assert "not yet supported" in low
+    assert "laboura" not in low
+    assert "vercel" not in low
+    assert "webserialapi" not in low
+    assert "env:" not in low

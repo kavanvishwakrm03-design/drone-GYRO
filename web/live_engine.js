@@ -71,11 +71,13 @@
       this.connected = false;
       this.motionMode = "still";
       this.faultMode = "none";
+      this.armMode = "disarmed";
       this.targetPose = { roll: 0, pitch: 0, yaw: 0 };
       this.roll = 0; this.pitch = 0; this.yaw = 0;
       this.t0 = performance.now();
       this.lastT = this.t0;
       this.motionStartT = this.t0;
+      this.motionStartYaw = 0;
       this.frozenSample = null;
       this.driftAccum = [0, 0, 0];
     }
@@ -107,6 +109,7 @@
     setMotion(mode, pose = {}) {
       this.motionMode = mode;
       this.motionStartT = performance.now();
+      this.motionStartYaw = this.yaw;
       if (pose.roll !== undefined) this.targetPose.roll = Number(pose.roll) || 0;
       if (pose.pitch !== undefined) this.targetPose.pitch = Number(pose.pitch) || 0;
       if (pose.yaw !== undefined) this.targetPose.yaw = Number(pose.yaw) || 0;
@@ -118,16 +121,20 @@
       if (faultMode !== "drift") this.driftAccum = [0, 0, 0];
     }
 
+    setArmMode(armMode) {
+      this.armMode = armMode || "disarmed";
+    }
+
     _desiredPose(nowMs) {
       const dtM = Math.max(0, (nowMs - this.motionStartT) / 1000.0);
-      const ramp = Math.sin(Math.min(dtM / 1.4, 1.0) * (Math.PI / 2.0));
+      const ramp = Math.sin(Math.min(dtM / 1.1, 1.0) * (Math.PI / 2.0));
       switch (this.motionMode) {
         case "guided_front": return { r: 0, p: -24.0 * ramp, y: this.yaw };
         case "guided_back":  return { r: 0, p: 24.0 * ramp, y: this.yaw };
         case "guided_left":  return { r: -24.0 * ramp, p: 0, y: this.yaw };
         case "guided_right": return { r: 24.0 * ramp, p: 0, y: this.yaw };
-        case "guided_cw":    return { r: 0, p: 0, y: wrap180(this.yaw + 22.0 / this.rateHz) };
-        case "guided_ccw":   return { r: 0, p: 0, y: wrap180(this.yaw - 22.0 / this.rateHz) };
+        case "guided_cw":    return { r: 0, p: 0, y: wrap180(this.motionStartYaw + 26.0 * dtM) };
+        case "guided_ccw":   return { r: 0, p: 0, y: wrap180(this.motionStartYaw - 26.0 * dtM) };
         case "manual_pose":  return { r: this.targetPose.roll, p: this.targetPose.pitch, y: this.targetPose.yaw };
         default:             return { r: 0, p: 0, y: this.yaw };
       }
@@ -147,7 +154,7 @@
       let des = this._desiredPose(now);
       if (this.faultMode === "no_response") des = { r: 0, p: 0, y: this.yaw };
 
-      const alpha = Math.min(1.0, dt * 6.0);
+      const alpha = Math.min(1.0, dt * 8.0);
       const newR = this.roll + alpha * (des.r - this.roll);
       const newP = this.pitch + alpha * (des.p - this.pitch);
       const newY = wrap180(this.yaw + alpha * wrap180(des.y - this.yaw));
@@ -197,6 +204,7 @@
         yaw_deg: yOut,
         source: "browser_simulator",
         has_attitude: true,
+        arm_state: this.armMode,
       };
       if (this.faultMode === "frozen") this.frozenSample = sample;
       return sample;

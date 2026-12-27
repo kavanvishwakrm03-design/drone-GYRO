@@ -12,15 +12,16 @@ except ImportError:
     serial = None  # type: ignore[assignment]
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
-from gyrocheck.models import CanonicalIMUSample
+from gyrocheck.models import ArmState, CanonicalIMUSample, VALID_SETUP_MATRIX
 
 MSP_API_VERSION = 1
 MSP_FC_VARIANT = 2
+MSP_STATUS = 101
 MSP_RAW_IMU = 102
 MSP_ATTITUDE = 108
 
 # Strict read-only allowlist (never send MSP_SET_MOTOR=214, MSP_SET_RAW_RC=200, etc.)
-ALLOWED_MSP_READ_COMMANDS = frozenset({MSP_API_VERSION, MSP_FC_VARIANT, MSP_RAW_IMU, MSP_ATTITUDE})
+ALLOWED_MSP_READ_COMMANDS = frozenset({MSP_API_VERSION, MSP_FC_VARIANT, MSP_STATUS, MSP_RAW_IMU, MSP_ATTITUDE})
 
 GRAVITY = 9.80665
 BETAFLIGHT_ACC_LSB_PER_G = 512.0  # Official Betaflight MSP_RAW_IMU convention (512 = 1g)
@@ -127,8 +128,16 @@ def decode_msp_attitude(payload: bytes) -> tuple[float, float, float]:
     return roll_deg, pitch_deg, yaw_deg
 
 
+def decode_msp_status_armed(payload: bytes) -> ArmState:
+    """Decode MSP_STATUS (cmd 101) BOXARM bit (bit 0 of 32-bit flightModeFlags at offset 6)."""
+    if len(payload) < 10:
+        return "unknown"
+    (flags,) = struct.unpack("<I", payload[6:10])
+    return "armed" if (flags & 0x01) else "disarmed"
+
+
 class BetaflightMSPAdapter(IMUAdapter):
-    """Read-only Betaflight MSP USB serial adapter."""
+    """Read-only Betaflight / INAV MSP USB serial adapter."""
 
     protocol_name = "MSP v1"
     readonly = True
@@ -136,18 +145,21 @@ class BetaflightMSPAdapter(IMUAdapter):
     def __init__(
         self,
         port: str,
-        baudrate: int = 115200,
+        baudrate: int | str = "auto",
         selected_firmware: str = "betaflight",
         timeout_s: float = 0.25,
     ) -> None:
         super().__init__()
         self.port = port
-        self.baudrate = int(baudrate)
+        self.baudrate_spec: int | str = baudrate
+        self.baudrate: int = 115200 if str(baudrate).lower() == "auto" else int(baudrate)
         self.selected_firmware = selected_firmware
         self.timeout_s = float(timeout_s)
         self._serial: Any | None = None
         self._buf = bytearray()
         self._t0 = time.monotonic()
+        self._arm_state: ArmState = "unknown"
+        self._last_status_poll_t = 0.0
 
     def _query_once(self, cmd: int, wait_s: float = 0.35) -> bytes | None:
         if self._serial is None:
@@ -184,10 +196,28 @@ class BetaflightMSPAdapter(IMUAdapter):
             msg = "pyserial is not installed on the server. Use Browser Web Serial API for USB devices."
             return FirmwareProbeResult(False, self.selected_firmware, None, False, True, self.protocol_name, self.port or "none", msg, [msg])
         try:
-            self._serial = serial.Serial(self.port, baudrate=self.baudrate, timeout=self.timeout_s)
-            self._buf.clear()
-            self._t0 = time.monotonic()
-            variant_payload = self._query_once(MSP_FC_VARIANT, wait_s=0.8)
+            candidates = (
+                list(VALID_SETUP_MATRIX.get(self.selected_firmware, {}).get("candidate_bauds", [115200, 57600, 921600]))
+                if str(self.baudrate_spec).lower() == "auto"
+                else [int(self.baudrate_spec)]
+            )
+            variant_payload = None
+            last_exc: Exception | None = None
+            for baud in candidates:
+                self.baudrate = int(baud)
+                try:
+                    self._serial = serial.Serial(self.port, baudrate=self.baudrate, timeout=self.timeout_s)
+                    self._buf.clear()
+                    self._t0 = time.monotonic()
+                    variant_payload = self._query_once(MSP_FC_VARIANT, wait_s=0.45 if len(candidates) > 1 else 0.8)
+                    if variant_payload is not None:
+                        break
+                    self.disconnect()
+                except Exception as exc:
+                    last_exc = exc
+                    self.disconnect()
+            if variant_payload is None and last_exc is not None and self._serial is None:
+                raise last_exc
             detected = decode_msp_fc_variant(variant_payload) if variant_payload else None
             self.detected_firmware = detected
             matched, msg = detect_firmware_mismatch(self.selected_firmware, detected)
@@ -204,6 +234,9 @@ class BetaflightMSPAdapter(IMUAdapter):
                     details=msg,
                     errors=[msg],
                 )
+            status_payload = self._query_once(MSP_STATUS, wait_s=0.25)
+            self._arm_state = decode_msp_status_armed(status_payload) if status_payload else "unknown"
+            self._last_status_poll_t = time.monotonic()
             self._connected = True
             return FirmwareProbeResult(
                 connected=True,
@@ -213,7 +246,7 @@ class BetaflightMSPAdapter(IMUAdapter):
                 blocked=False,
                 protocol=self.protocol_name,
                 port_or_endpoint=self.port,
-                details=f"Betaflight MSP connected on {self.port} ({msg})",
+                details=f"MSP connected on {self.port} @ {self.baudrate} baud ({msg})",
             )
         except Exception as exc:
             self.disconnect()
@@ -234,6 +267,12 @@ class BetaflightMSPAdapter(IMUAdapter):
         if not self._connected or self._serial is None:
             return None
         try:
+            now_mono = time.monotonic()
+            if now_mono - self._last_status_poll_t >= 0.30:
+                self._last_status_poll_t = now_mono
+                status_payload = self._query_once(MSP_STATUS, wait_s=0.06)
+                if status_payload is not None:
+                    self._arm_state = decode_msp_status_armed(status_payload)
             imu_payload = self._query_once(MSP_RAW_IMU, wait_s=0.12)
             att_payload = self._query_once(MSP_ATTITUDE, wait_s=0.12)
             if imu_payload is None or att_payload is None:
@@ -241,7 +280,7 @@ class BetaflightMSPAdapter(IMUAdapter):
             gx, gy, gz, ax, ay, az = decode_msp_raw_imu(imu_payload)
             roll_deg, pitch_deg, yaw_deg = decode_msp_attitude(att_payload)
             return CanonicalIMUSample(
-                time_s=time.monotonic() - self._t0,
+                time_s=now_mono - self._t0,
                 gx=gx,
                 gy=gy,
                 gz=gz,
@@ -251,8 +290,9 @@ class BetaflightMSPAdapter(IMUAdapter):
                 roll_deg=roll_deg,
                 pitch_deg=pitch_deg,
                 yaw_deg=yaw_deg,
-                source="betaflight_msp",
+                source=f"{self.selected_firmware}_msp",
                 has_attitude=True,
+                arm_state=self._arm_state,
             )
         except Exception:
             return None

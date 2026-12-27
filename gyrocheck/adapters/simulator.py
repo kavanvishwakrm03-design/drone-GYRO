@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 
 from gyrocheck.adapters.base import FirmwareProbeResult, IMUAdapter, detect_firmware_mismatch
-from gyrocheck.models import CanonicalIMUSample
+from gyrocheck.models import ArmState, CanonicalIMUSample
 
 SimMotionMode = Literal[
     "still",
@@ -65,6 +65,7 @@ class SimulatorAdapter(IMUAdapter):
         self._motion_mode: SimMotionMode = "still"
         self._motion_start_t = self._t0
         self._fault_mode: SimFaultMode = "none"
+        self._arm_mode: ArmState = "disarmed"
 
         self._roll_deg = 0.0
         self._pitch_deg = 0.0
@@ -95,6 +96,9 @@ class SimulatorAdapter(IMUAdapter):
             self._frozen_sample = None
         if fault_mode != "drift":
             self._drift_accum_deg[:] = 0.0
+
+    def set_arm_mode(self, arm_mode: ArmState) -> None:
+        self._arm_mode = arm_mode
 
     def connect(self) -> FirmwareProbeResult:
         self._t0 = time.monotonic()
@@ -247,6 +251,7 @@ class SimulatorAdapter(IMUAdapter):
             yaw_deg=float(y_out),
             source="simulator",
             has_attitude=True,
+            arm_state=self._arm_mode,
         )
 
         if self._fault_mode == "frozen":

@@ -8,17 +8,55 @@
     ccw:   { label: "Yaw Anticlockwise",     hint: "Rotate anticlockwise from top ~30 deg.", arrow: "M38 18 A14 14 0 1 0 36 38 M19 14 L13 21 L22 22" },
   };
 
+  const DRONE_TYPE_FALLBACK = {
+    tricopter: "Tricopter",
+    quadcopter: "Quadcopter",
+    hexacopter: "Hexacopter",
+    octocopter: "Octocopter",
+    y6: "Y6 Coaxial",
+    x8: "X8 Coaxial",
+    vtol_quadplane: "VTOL Quadplane",
+    tiltrotor: "Tiltrotor",
+    tailsitter: "Tailsitter",
+    fixed_wing: "Fixed Wing",
+    helicopter: "Helicopter",
+    other: "Other",
+  };
+
+  const BOARD_FALLBACK = {
+    stm32_f4: "STM32 F4",
+    stm32_f7: "STM32 F7",
+    stm32_h7: "STM32 H7",
+    stm32_g4: "STM32 G4",
+    esp32: "ESP32",
+    esp32_s3: "ESP32-S3",
+    rp2040: "RP2040",
+    teensy: "Teensy",
+    arduino: "Arduino",
+    other: "Other",
+  };
+
   const HISTORY_KEY = "gyrocheck_history_v1";
+  const PROFILES_KEY = "gyrocheck_profiles_v1";
+  const ACTIVE_PROFILE_KEY = "gyrocheck_active_profile_id_v1";
   const SETUP_KEY = "gyrocheck_setup";
   const THRESHOLDS_KEY = "gyrocheck_thresholds_yaml";
 
   let setupMeta = null;
+  let profiles = [];
+  let activeProfileId = "default";
+  let editingProfileId = null; // null => creating new or editing active
+
   let activeMode = "home"; // home | live | simulator | csv
   let activeEngine = "browser_sim"; // browser_sim | webserial | local_ws
   let isConnected = false;
-  let isVercelOnline = false;
-  let esp32WifiAllowed = true;
-  let esp32WifiReason = "";
+  let showLocalHostControls = false;
+  let wifiAllowedHere = false;
+  let wifiBlockedReason = "";
+
+  // Safety Status Button state
+  let currentArmState = "unknown"; // unknown | disarmed | armed
+  let safetyConfirmedByUser = false;
 
   let liveWs = null;
   let webSerialClient = null;
@@ -37,13 +75,14 @@
   let liveSessionSummary = null;
 
   let lastCsvReport = null;
-  let lastCsvRequestState = null; // { useSample, sample_scenario, fs_hz, rpm, blade_count, drone_name }
+  let lastCsvRequestState = null;
 
   const drone3d = new window.Drone3DRenderer(document.getElementById("drone3dCanvas"));
 
   function $(id) { return document.getElementById(id); }
 
   function setBadge(el, status, customText) {
+    if (!el) return;
     el.className = "badge " + (status === "green" ? "badge-green" : status === "red" ? "badge-red" : "badge-grey");
     el.textContent = customText || status.toUpperCase();
   }
@@ -53,12 +92,130 @@
     return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
   }
 
+  function genId() {
+    return "prof_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6);
+  }
+
+  function normalizeLegacySetup(raw = {}) {
+    let fw = raw.firmware || "ardupilot";
+    if (fw === "custom_esp32") fw = "custom_serial";
+    if (fw === "simulator") fw = "ardupilot";
+
+    let board = raw.board || "stm32_f4";
+    if (board === "stm32") board = "stm32_f4";
+
+    let conn = raw.connection || "usb";
+    if (conn === "simulator") conn = "usb";
+    if (!wifiAllowedHere && conn === "wifi") conn = "usb";
+
+    let baud = raw.baudrate;
+    if (baud === undefined || baud === null || baud === "") baud = "auto";
+    else if (String(baud).toLowerCase() !== "auto") {
+      const n = Number(baud);
+      baud = Number.isFinite(n) && n >= 9600 && n <= 921600 ? n : "auto";
+    } else {
+      baud = "auto";
+    }
+
+    return {
+      profile_id: raw.profile_id || raw.id || "default",
+      company_name: String(raw.company_name || ""),
+      drone_name: String(raw.drone_name || "MyQuad-01"),
+      drone_type: raw.drone_type || "quadcopter",
+      firmware: fw,
+      board,
+      connection: conn,
+      port: String(raw.port || ""),
+      baudrate: baud,
+      wifi_host: String(raw.wifi_host || "192.168.4.1"),
+      wifi_port: Number(raw.wifi_port) || 8765,
+    };
+  }
+
+  function getActiveProfile() {
+    return profiles.find(p => p.profile_id === activeProfileId) || profiles[0] || normalizeLegacySetup({});
+  }
+
+  function persistProfiles() {
+    localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+    localStorage.setItem(ACTIVE_PROFILE_KEY, activeProfileId);
+    const active = getActiveProfile();
+    localStorage.setItem(SETUP_KEY, JSON.stringify(active));
+  }
+
+  // ---------------- SAFETY STATUS BUTTON (RED / BLUE / GREEN) ----------------
+  function getSafetyColor() {
+    if (!isConnected || currentArmState === "armed") return "red";
+    if (safetyConfirmedByUser) return "green";
+    return "blue";
+  }
+
+  function syncSafetyStatusUI() {
+    const color = getSafetyColor();
+    const btn = $("btnSafetyStatus");
+    const txt = $("safetyStatusText");
+    btn.className = `safety-status-btn safety-${color}`;
+
+    const modalBadge = $("safetyModalColorBadge");
+    const stateDesc = $("safetyStateDescription");
+    const btnConfirm = $("btnConfirmSafe");
+    const chkProps = $("chkPropsOff");
+    const chkBatt = $("chkBatteryOut");
+
+    if (!isConnected) {
+      safetyConfirmedByUser = false;
+      txt.textContent = "Safety: Red — Not Connected";
+      setBadge(modalBadge, "red", "RED");
+      stateDesc.textContent = "Not connected. Connect to a controller or simulator first before confirming hardware safety.";
+      btnConfirm.disabled = true;
+    } else if (currentArmState === "armed") {
+      safetyConfirmedByUser = false;
+      txt.textContent = "Safety: Red — ARMED (Disarm Motors!)";
+      setBadge(modalBadge, "red", "RED · ARMED");
+      stateDesc.textContent = "DANGER: Controller reports ARMED. Disarm motors on your transmitter and disconnect flight battery before confirming.";
+      btnConfirm.disabled = true;
+    } else if (safetyConfirmedByUser) {
+      if (currentArmState === "unknown") {
+        txt.textContent = "Safety: Green — Confirmed by User Only";
+        setBadge(modalBadge, "green", "GREEN · USER ONLY");
+        stateDesc.textContent = "Arm state cannot be read from this link — confirmed by user only (propellers off & flight battery disconnected).";
+      } else {
+        txt.textContent = "Safety: Green — Safe (Disarmed & Confirmed)";
+        setBadge(modalBadge, "green", "GREEN · SAFE");
+        stateDesc.textContent = "Flight controller reports DISARMED, and you confirmed propellers off & flight battery disconnected.";
+      }
+      btnConfirm.disabled = !(chkProps.checked && chkBatt.checked);
+    } else {
+      txt.textContent = "Safety: Blue — Click to Confirm Safe";
+      setBadge(modalBadge, "grey", "BLUE · UNCONFIRMED");
+      if (currentArmState === "unknown") {
+        stateDesc.textContent = "Connected, awaiting confirmation. Arm state cannot be read — if confirmed safe, status will be marked confirmed by user only.";
+      } else {
+        stateDesc.textContent = "Connected and controller reports DISARMED. Check propellers off and flight battery out to turn status Green.";
+      }
+      btnConfirm.disabled = !(chkProps.checked && chkBatt.checked);
+    }
+
+    const armLbl = currentArmState === "armed" ? "ARMED" : (currentArmState === "disarmed" ? "Disarmed" : "Unknown");
+    $("valArmState").textContent = armLbl;
+    $("valArmState").style.color = currentArmState === "armed" ? "#dc2626" : (currentArmState === "disarmed" ? "#059669" : "#4a4a4a");
+
+    if (liveSessionSummary) {
+      liveSessionSummary.arm_state = currentArmState;
+      liveSessionSummary.safety_status = color;
+    }
+  }
+
   function createEmptyLiveSummary(setup) {
     return {
+      company_name: setup?.company_name || "",
       drone_name: setup?.drone_name || "MyQuad-01",
-      firmware: activeMode === "simulator" ? "simulator" : (setup?.firmware || "betaflight"),
-      board: setup?.board || "stm32",
+      drone_type: setup?.drone_type || "quadcopter",
+      firmware: activeMode === "simulator" ? "simulator" : (setup?.firmware || "ardupilot"),
+      board: setup?.board || "stm32_f4",
       connection: activeMode === "simulator" ? "simulator" : (setup?.connection || "usb"),
+      arm_state: currentArmState,
+      safety_status: getSafetyColor(),
       safety_mode: "READ-ONLY (Arming & Motor Control Disabled)",
       calibration_gyro: null,
       calibration_accel: null,
@@ -67,13 +224,10 @@
     };
   }
 
-  // ---------------- BROWSER HISTORY (NO SERVER FILE STORAGE) ----------------
+  // ---------------- BROWSER HISTORY ----------------
   function loadBrowserHistory() {
-    try {
-      return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
-    } catch (_) {
-      return [];
-    }
+    try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); }
+    catch (_) { return []; }
   }
 
   function saveBrowserHistoryItem(item) {
@@ -87,7 +241,7 @@
     const container = $("historyList");
     const items = loadBrowserHistory();
     if (!items.length) {
-      container.innerHTML = `<p class="muted">No diagnostics recorded yet in this browser. Run a CSV analysis or Live/Simulator test to save history locally.</p>`;
+      container.innerHTML = `<p class="muted">No diagnostics recorded yet. Run a CSV analysis, Live Test, or Simulator session to save results.</p>`;
       return;
     }
     container.innerHTML = items.map((it, idx) => `
@@ -97,7 +251,7 @@
           <div class="muted">${it.timestamp} · ${it.detail}</div>
         </div>
         <div class="btn-row">
-          ${it.kind === "live" && it.live_summary ? `<button class="btn btn-secondary btn-sm" data-history-pdf="${idx}">PDF</button>` : ""}
+          ${it.kind === "live" && it.live_summary ? `<button type="button" class="btn btn-secondary btn-sm" data-history-pdf="${idx}">PDF</button>` : ""}
         </div>
       </div>
     `).join("");
@@ -105,28 +259,96 @@
     container.querySelectorAll("[data-history-pdf]").forEach((btn) => {
       btn.onclick = async () => {
         const entry = items[Number(btn.dataset.historyPdf)];
-        if (!entry) return;
-        await downloadLivePdfPayload(entry.live_summary, entry.samples || []);
+        if (entry) await downloadLivePdfPayload(entry.live_summary, entry.samples || []);
       };
     });
   }
 
+  // ---------------- VIEW NAVIGATION & NEW TEST ----------------
+  function closeAllModals() {
+    $("setupModal").classList.add("hidden");
+    $("safetyModal").classList.add("hidden");
+  }
+
   function showView(name) {
+    closeAllModals();
     activeMode = name;
     document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
     if (name === "home") {
       $("viewHome").classList.add("active");
+      renderProfilesList();
       renderBrowserHistory();
     } else if (name === "csv") {
       $("viewCsv").classList.add("active");
     } else {
       $("viewLive").classList.add("active");
       const isSim = name === "simulator";
-      $("liveViewTitle").textContent = isSim ? "Virtual Simulator — Live 3D IMU Test" : "Live Hardware IMU Test";
+      $("liveViewTitle").textContent = isSim ? "3D Simulator — Virtual IMU Test" : "Live Hardware IMU Test";
       $("simControlsPanel").classList.toggle("hidden", !isSim);
-      $("liveTransportWrap").classList.toggle("hidden", isSim);
+      $("liveTransportWrap").classList.toggle("hidden", isSim || !showLocalHostControls);
+      drone3d.setDroneType(getActiveProfile().drone_type);
       updateWebSerialNotice();
     }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function resetAllTestResultsKeepProfile() {
+    const active = getActiveProfile();
+    liveHistory = [];
+    guidedCaptureActive = false;
+    guidedCaptureSamples = [];
+    browserCalibration = { calibrated: false, gyro_bias_dps: [0, 0, 0], accel_offset_deg: [0, 0] };
+    browserAngleTracker = null;
+    liveSessionSummary = createEmptyLiveSummary(active);
+
+    // Reset safety confirmation (drop back to blue if connected+disarmed, or red if disconnected/armed)
+    safetyConfirmedByUser = false;
+    $("chkPropsOff").checked = false;
+    $("chkBatteryOut").checked = false;
+    syncSafetyStatusUI();
+
+    // Reset Live UI panels
+    $("disconnectBanner").classList.add("hidden");
+    $("mismatchBanner").classList.add("hidden");
+    setBadge($("calGyroBadge"), "grey", "Pending");
+    $("calGyroMsg").textContent = "Keep drone still and press Calibrate.";
+    setBadge($("calAccelBadge"), "grey", "Pending");
+    $("calAccelMsg").textContent = "Keep drone flat and level on surface.";
+
+    setBadge($("tiltGyroBadge"), "grey", "Idle");
+    $("tiltGyroMsg").textContent = "Run a guided tilt step.";
+    setBadge($("tiltAccelBadge"), "grey", "Idle");
+    $("tiltAccelMsg").textContent = "Run a guided tilt step.";
+    $("tiltSummaryGrid").innerHTML = "";
+    $("btnEvalTiltStep").disabled = true;
+
+    $("angleHoldBar").style.width = "0%";
+    $("angleHoldStatus").textContent = "Ready (hold target within tolerance for 2.0s)";
+    $("angleMeasuredLive").textContent = "Gyro: --° | Accel: --°";
+    setBadge($("angleGyroBadge"), "grey", "Idle");
+    $("angleGyroMsg").textContent = "Start angle test.";
+    setBadge($("angleAccelBadge"), "grey", "Idle");
+    $("angleAccelMsg").textContent = "Start angle test.";
+    $("btnFinishAngleTest").disabled = true;
+
+    if (!isConnected) {
+      drone3d.setAttitude(0, 0, 0);
+      $("valRoll").textContent = "0.0°";
+      $("valPitch").textContent = "0.0°";
+      $("valYaw").textContent = "0.0°";
+      $("valGyro").textContent = "0.0, 0.0, 0.0";
+      $("valAccel").textContent = "0.00, 0.00, -9.81";
+    }
+    window.GyroCharts.drawLiveSparkline($("liveSparkCanvas"), []);
+
+    // Clear CSV results while preserving drone profile & RPM defaults
+    lastCsvReport = null;
+    lastCsvRequestState = null;
+    $("csvResultsArea").classList.add("hidden");
+    $("btnDownloadCsvPdf").classList.add("hidden");
+    $("csvFileInput").value = "";
+    $("csvHandTiltBanner").classList.add("hidden");
+    $("csvWarningsBox").classList.add("hidden");
   }
 
   function updateWebSerialNotice() {
@@ -135,44 +357,109 @@
       notice.classList.add("hidden");
       return;
     }
-    const transport = $("liveTransportSelect").value;
-    if (transport === "webserial" && !window.GyroWebSerial.WebSerialIMUClient.isSupported()) {
-      notice.textContent = "Web Serial API is not supported in this browser. Open in desktop Chrome or Edge over HTTPS or localhost, or switch to Simulator.";
+    const usePicker = !showLocalHostControls || $("liveTransportSelect").value === "webserial";
+    if (usePicker && !window.GyroWebSerial.WebSerialIMUClient.isSupported()) {
+      notice.textContent = "Direct USB port selection requires Chrome or Edge on desktop. You can also use Simulator or Upload CSV anytime.";
       notice.classList.remove("hidden");
     } else {
       notice.classList.add("hidden");
     }
   }
 
-  // ---------------- SETUP & VALID COMBINATIONS ----------------
+  // ---------------- PROFILES & VALID SETUP COMBINATIONS ----------------
   async function loadSetup() {
-    const res = await fetch("/api/setup");
-    setupMeta = await res.json();
-    isVercelOnline = Boolean(setupMeta.is_vercel) || !isLocalHost();
-    esp32WifiAllowed = !isVercelOnline && Boolean(setupMeta.esp32_wifi_allowed);
-    esp32WifiReason = setupMeta.esp32_wifi_disabled_reason || (
-      "ESP32 Wi-Fi mode is disabled online (HTTPS/Vercel) because cloud deployments cannot reach local 192.168.x.x LAN devices. Use Custom ESP32 via USB (Web Serial) or run GyroCheck locally."
-    );
+    try {
+      const res = await fetch("/api/setup");
+      setupMeta = await res.json();
+    } catch (_) {
+      setupMeta = { setup: normalizeLegacySetup({}), valid_matrix: {}, labels: {}, ports: [], is_vercel: false, esp32_wifi_allowed: true };
+    }
 
-    $("envBadge").textContent = isVercelOnline ? "Env: Vercel / Online (Web Serial)" : "Env: Local (Web Serial + Local USB/Wi-Fi)";
+    showLocalHostControls = isLocalHost() && !Boolean(setupMeta.is_vercel);
+    wifiAllowedHere = showLocalHostControls && Boolean(setupMeta.esp32_wifi_allowed);
+    wifiBlockedReason = "Device Wi-Fi telemetry works on a local computer network only. Online deployments select USB devices directly through your browser port picker.";
 
-    // Configure transport options
     const trSel = $("liveTransportSelect");
     const optLocal = Array.from(trSel.options).find(o => o.value === "local_ws");
-    if (optLocal) optLocal.disabled = isVercelOnline;
-    if (isVercelOnline) trSel.value = "webserial";
+    if (optLocal) optLocal.disabled = !showLocalHostControls;
+    if (!showLocalHostControls) trSel.value = "webserial";
 
-    const localSaved = localStorage.getItem(SETUP_KEY);
-    let setup = setupMeta.setup;
-    if (localSaved) {
-      try { setup = { ...setup, ...JSON.parse(localSaved) }; } catch (_) {}
+    // Load or migrate profiles list
+    let savedList = [];
+    try { savedList = JSON.parse(localStorage.getItem(PROFILES_KEY) || "[]"); } catch (_) {}
+    if (!Array.isArray(savedList) || !savedList.length) {
+      let seed = setupMeta.setup || {};
+      try {
+        const legacy = JSON.parse(localStorage.getItem(SETUP_KEY) || "null");
+        if (legacy) seed = { ...seed, ...legacy };
+      } catch (_) {}
+      profiles = [normalizeLegacySetup(seed)];
+      activeProfileId = profiles[0].profile_id;
+    } else {
+      profiles = savedList.map(normalizeLegacySetup);
+      activeProfileId = localStorage.getItem(ACTIVE_PROFILE_KEY) || profiles[0].profile_id;
+      if (!profiles.some(p => p.profile_id === activeProfileId)) activeProfileId = profiles[0].profile_id;
     }
-    if (!esp32WifiAllowed && setup.connection === "wifi") {
-      setup.connection = "usb";
+    persistProfiles();
+
+    const active = getActiveProfile();
+    populatePortList(setupMeta.ports || [], active.port);
+    applyProfileToApp(active, false);
+    renderProfilesList();
+    syncSafetyStatusUI();
+  }
+
+  function renderProfilesList() {
+    const container = $("profilesList");
+    const dtLabels = setupMeta?.labels?.drone_type || DRONE_TYPE_FALLBACK;
+    const fwLabels = setupMeta?.labels?.firmware || {};
+    const bLabels = setupMeta?.labels?.board || BOARD_FALLBACK;
+
+    container.innerHTML = profiles.map(p => {
+      const isAct = p.profile_id === activeProfileId;
+      const comp = p.company_name ? p.company_name : "Personal Fleet";
+      const baudTxt = String(p.baudrate).toLowerCase() === "auto" ? "Auto Baud" : `${p.baudrate} baud`;
+      return `
+        <button type="button" class="profile-card ${isAct ? "active" : ""}" data-select-profile="${p.profile_id}">
+          <span class="profile-company">${escapeHtml(comp)}</span>
+          <span class="profile-name">${escapeHtml(p.drone_name)}</span>
+          <span class="profile-meta">${escapeHtml(dtLabels[p.drone_type] || p.drone_type)} · ${escapeHtml(fwLabels[p.firmware] || p.firmware)}</span>
+          <span class="profile-meta">${escapeHtml(bLabels[p.board] || p.board)} · ${baudTxt}</span>
+        </button>
+      `;
+    }).join("");
+
+    container.querySelectorAll("[data-select-profile]").forEach(btn => {
+      btn.onclick = () => {
+        const found = profiles.find(p => p.profile_id === btn.dataset.selectProfile);
+        if (found) applyProfileToApp(found, true);
+      };
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function applyProfileToApp(profile, syncServer = true) {
+    activeProfileId = profile.profile_id;
+    persistProfiles();
+    drone3d.setDroneType(profile.drone_type);
+    updateSetupSummary(profile);
+    renderProfilesList();
+    if (syncServer) {
+      try {
+        await fetch("/api/setup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(profile),
+        });
+      } catch (_) {}
     }
-    populateSetupModal(setup);
-    updateSetupSummary(setup);
-    populatePortList(setupMeta.ports, setup.port);
   }
 
   function populatePortList(ports, selectedPort) {
@@ -180,9 +467,7 @@
     sel.innerHTML = "";
     const optNone = document.createElement("option");
     optNone.value = "";
-    optNone.textContent = isVercelOnline
-      ? "Port selected in browser via Web Serial"
-      : (ports.length ? "-- Select Local Port --" : "No local serial ports detected");
+    optNone.textContent = ports.length ? "-- Auto / Select Detected Port --" : "No local serial ports detected";
     sel.appendChild(optNone);
     for (const p of ports) {
       const opt = document.createElement("option");
@@ -191,82 +476,126 @@
       if (p.device === selectedPort) opt.selected = true;
       sel.appendChild(opt);
     }
-    if (selectedPort && !ports.some(p => p.device === selectedPort)) {
-      $("setupPortManual").value = selectedPort;
+    $("setupPortManual").value = selectedPort && !ports.some(p => p.device === selectedPort) ? selectedPort : "";
+  }
+
+  function rebuildSelectOptions(selectEl, keys, labelMap, preferredValue) {
+    selectEl.innerHTML = "";
+    for (const k of keys) {
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = labelMap[k] || k;
+      selectEl.appendChild(opt);
     }
+    if (keys.includes(preferredValue)) selectEl.value = preferredValue;
+    else if (keys.length) selectEl.value = keys[0];
   }
 
   function applyValidSetupConstraints() {
-    if (!setupMeta) return;
+    if (!setupMeta || !setupMeta.valid_matrix) return;
     const fw = $("setupFirmware").value;
-    const rules = setupMeta.valid_matrix[fw];
-    const boardSel = $("setupBoard");
-    const connSel = $("setupConnection");
+    const rules = setupMeta.valid_matrix[fw] || setupMeta.valid_matrix.ardupilot;
+    const dtLabels = setupMeta?.labels?.drone_type || DRONE_TYPE_FALLBACK;
+    const bLabels = setupMeta?.labels?.board || BOARD_FALLBACK;
+    const cLabels = setupMeta?.labels?.connection || { usb: "USB Serial", wifi: "Wi-Fi (Local Network)" };
 
-    for (const opt of boardSel.options) {
-      opt.disabled = !rules.boards.includes(opt.value);
-    }
-    if (!rules.boards.includes(boardSel.value)) {
-      boardSel.value = rules.boards[0];
-    }
+    // 1. Show ONLY boards that work with this firmware (skip legacy alias "stm32" in UI list)
+    const allowedBoards = (rules.boards || []).filter(b => b !== "stm32");
+    rebuildSelectOptions($("setupBoard"), allowedBoards, bLabels, $("setupBoard").value);
 
-    for (const opt of connSel.options) {
-      const allowRule = rules.connections.includes(opt.value);
-      const allowWifiHere = opt.value !== "wifi" || esp32WifiAllowed;
-      opt.disabled = !(allowRule && allowWifiHere);
-    }
-    if (connSel.options[connSel.selectedIndex]?.disabled) {
-      connSel.value = rules.connections.find(c => c !== "wifi" || esp32WifiAllowed) || "usb";
-    }
+    // 2. Show ONLY drone types that work with this firmware
+    const allowedTypes = rules.drone_types || Object.keys(DRONE_TYPE_FALLBACK);
+    rebuildSelectOptions($("setupDroneType"), allowedTypes, dtLabels, $("setupDroneType").value);
 
-    // Show clear explanation whenever Custom ESP32 is selected online
+    // 3. Show ONLY connections that actually work for this firmware + selected board + environment
+    const selectedBoard = $("setupBoard").value;
+    const wifiCapableBoard = !rules.wifi_boards || rules.wifi_boards.includes(selectedBoard);
+    const allowedConns = (rules.connections || ["usb"]).filter(c => {
+      if (c === "simulator") return false;
+      if (c === "wifi") return wifiAllowedHere && wifiCapableBoard;
+      return true;
+    });
+    rebuildSelectOptions($("setupConnection"), allowedConns, cLabels, $("setupConnection").value);
+
+    const conn = $("setupConnection").value;
+    const isWifi = conn === "wifi";
+    $("setupUsbBlock").classList.toggle("hidden", isWifi);
+    $("setupWifiBlock").classList.toggle("hidden", !isWifi);
+
+    // Show manual/detected port & refresh button ONLY on localhost
+    $("setupServerPortWrap").classList.toggle("hidden", !showLocalHostControls || isWifi);
+    $("setupManualPortWrap").classList.toggle("hidden", !showLocalHostControls || isWifi);
+    $("btnRefreshPorts").classList.toggle("hidden", !showLocalHostControls || isWifi);
+    $("setupOnlinePortNote").classList.toggle("hidden", showLocalHostControls || isWifi);
+
+    // Show friendly non-technical Wi-Fi note only when Wi-Fi MCU selected online
     const wifiWarn = $("wifiDisabledOnlineBanner");
-    if (fw === "custom_esp32" && !esp32WifiAllowed) {
-      wifiWarn.textContent = esp32WifiReason;
+    if (fw === "custom_serial" && wifiCapableBoard && !wifiAllowedHere) {
+      wifiWarn.textContent = wifiBlockedReason;
       wifiWarn.classList.remove("hidden");
     } else {
       wifiWarn.classList.add("hidden");
     }
 
-    const isWifi = connSel.value === "wifi";
-    $("setupUsbBlock").classList.toggle("hidden", isWifi);
-    $("setupWifiBlock").classList.toggle("hidden", !isWifi);
-    $("setupServerPortWrap").classList.toggle("hidden", isVercelOnline);
-
-    const isEsp32 = fw === "custom_esp32";
-    $("esp32DocsBox").classList.toggle("hidden", !isEsp32);
-    if (isEsp32) loadEsp32FirmwareDocs();
+    const isCustom = fw === "custom_serial";
+    $("esp32DocsBox").classList.toggle("hidden", !isCustom);
+    if (isCustom) loadEsp32FirmwareDocs();
     $("setupValidationMsg").classList.add("hidden");
   }
 
   async function loadEsp32FirmwareDocs() {
-    const res = await fetch("/api/esp32/firmware");
-    const data = await res.json();
-    $("esp32WiringText").textContent = data.wiring_md;
-    $("esp32SketchText").textContent = data.sketch;
+    try {
+      const res = await fetch("/api/esp32/firmware");
+      const data = await res.json();
+      $("esp32WiringText").textContent = data.wiring_md;
+      $("esp32SketchText").textContent = data.sketch;
+    } catch (_) {}
   }
 
-  function populateSetupModal(setup) {
-    $("setupDroneName").value = setup.drone_name || "MyQuad-01";
-    $("setupFirmware").value = setup.firmware === "simulator" ? "ardupilot" : (setup.firmware || "ardupilot");
-    $("setupBoard").value = setup.board || "stm32";
-    $("setupConnection").value = (!esp32WifiAllowed && setup.connection === "wifi") ? "usb" : (setup.connection === "simulator" ? "usb" : (setup.connection || "usb"));
-    $("setupBaudrate").value = setup.baudrate || 115200;
-    $("setupWifiHost").value = setup.wifi_host || "192.168.4.1";
-    $("setupWifiPort").value = setup.wifi_port || 8765;
+  function openSetupModalForProfile(profile, isNew = false) {
+    editingProfileId = isNew ? null : profile.profile_id;
+    $("setupModalTitle").textContent = isNew ? "Add New Drone Profile" : "Edit Drone Profile & Setup";
+    const norm = normalizeLegacySetup(profile);
+
+    $("setupCompanyName").value = norm.company_name;
+    $("setupDroneName").value = norm.drone_name;
+    $("setupFirmware").value = norm.firmware;
     applyValidSetupConstraints();
+
+    if (Array.from($("setupDroneType").options).some(o => o.value === norm.drone_type)) {
+      $("setupDroneType").value = norm.drone_type;
+    }
+    if (Array.from($("setupBoard").options).some(o => o.value === norm.board)) {
+      $("setupBoard").value = norm.board;
+    }
+    applyValidSetupConstraints();
+
+    if (Array.from($("setupConnection").options).some(o => o.value === norm.connection)) {
+      $("setupConnection").value = norm.connection;
+    }
+    applyValidSetupConstraints();
+
+    $("setupBaudrate").value = String(norm.baudrate || "auto");
+    $("setupWifiHost").value = norm.wifi_host || "192.168.4.1";
+    $("setupWifiPort").value = norm.wifi_port || 8765;
+    populatePortList(setupMeta?.ports || [], norm.port || "");
+    $("setupModal").classList.remove("hidden");
   }
 
   function gatherSetupFromModal() {
-    const manualPort = $("setupPortManual").value.trim();
-    const selPort = $("setupPortSelect").value.trim();
+    const manualPort = showLocalHostControls ? $("setupPortManual").value.trim() : "";
+    const selPort = showLocalHostControls ? $("setupPortSelect").value.trim() : "";
+    const rawBaud = $("setupBaudrate").value;
     return {
+      profile_id: editingProfileId || genId(),
+      company_name: $("setupCompanyName").value.trim(),
       drone_name: $("setupDroneName").value.trim() || "MyQuad-01",
+      drone_type: $("setupDroneType").value || "quadcopter",
       firmware: $("setupFirmware").value,
       board: $("setupBoard").value,
       connection: $("setupConnection").value,
       port: manualPort || selPort,
-      baudrate: Number($("setupBaudrate").value) || 115200,
+      baudrate: rawBaud === "auto" ? "auto" : (Number(rawBaud) || "auto"),
       wifi_host: $("setupWifiHost").value.trim() || "192.168.4.1",
       wifi_port: Number($("setupWifiPort").value) || 8765,
       simulated_firmware_override: $("simFwOverride").value || null,
@@ -274,13 +603,15 @@
   }
 
   function updateSetupSummary(setup) {
+    const dtLbl = setupMeta?.labels?.drone_type?.[setup.drone_type] || DRONE_TYPE_FALLBACK[setup.drone_type] || setup.drone_type;
     const fwLbl = setupMeta?.labels?.firmware?.[setup.firmware] || setup.firmware;
-    const bLbl = setupMeta?.labels?.board?.[setup.board] || setup.board;
-    const cLbl = setupMeta?.labels?.connection?.[setup.connection] || setup.connection;
-    const ep = setup.connection === "wifi"
-      ? `${setup.wifi_host}:${setup.wifi_port}`
-      : (isVercelOnline ? "Browser Web Serial" : (setup.port || "Web Serial / Local USB"));
-    $("homeSetupSummary").textContent = `${setup.drone_name} | ${fwLbl} | ${bLbl} | ${cLbl} (${ep})`;
+    const bLbl = setupMeta?.labels?.board?.[setup.board] || BOARD_FALLBACK[setup.board] || setup.board;
+    const baudLbl = String(setup.baudrate).toLowerCase() === "auto" ? "Auto Baud" : `${setup.baudrate} baud`;
+    const prefix = setup.company_name ? `${setup.company_name} · ` : "";
+    const portPart = setup.connection === "wifi"
+      ? `Wi-Fi ${setup.wifi_host}:${setup.wifi_port}`
+      : (showLocalHostControls && setup.port ? `USB (${setup.port})` : "USB Port Picker");
+    $("homeSetupSummary").textContent = `${prefix}${setup.drone_name} · ${dtLbl} · ${fwLbl} · ${bLbl} · ${baudLbl} · ${portPart}`;
   }
 
   async function saveSetupFromModal() {
@@ -296,13 +627,18 @@
       $("setupValidationMsg").classList.remove("hidden");
       return false;
     }
-    localStorage.setItem(SETUP_KEY, JSON.stringify(data.setup));
-    updateSetupSummary(data.setup);
+
+    const saved = normalizeLegacySetup({ ...data.setup, profile_id: setup.profile_id });
+    const idx = profiles.findIndex(p => p.profile_id === saved.profile_id);
+    if (idx >= 0) profiles[idx] = saved;
+    else profiles.unshift(saved);
+
+    await applyProfileToApp(saved, false);
     $("setupModal").classList.add("hidden");
     return true;
   }
 
-  // ---------------- LIVE TELEMETRY INGESTION (UNIFIED UI UPDATER) ----------------
+  // ---------------- LIVE TELEMETRY INGESTION ----------------
   function handleIncomingSample(s) {
     lastSampleWallMs = performance.now();
     if (disconnectNotified) {
@@ -310,6 +646,14 @@
       $("disconnectBanner").classList.add("hidden");
     }
     setBadge($("wsLiveIndicator"), "green", "Streaming");
+
+    if (s.arm_state && s.arm_state !== currentArmState) {
+      currentArmState = s.arm_state;
+      syncSafetyStatusUI();
+    } else if (s.arm_state === "armed" && safetyConfirmedByUser) {
+      currentArmState = "armed";
+      syncSafetyStatusUI();
+    }
 
     drone3d.setAttitude(s.roll_deg, s.pitch_deg, s.yaw_deg);
     $("valRoll").textContent = `${s.roll_deg.toFixed(1)}°`;
@@ -322,9 +666,7 @@
     if (liveHistory.length > 400) liveHistory.shift();
     window.GyroCharts.drawLiveSparkline($("liveSparkCanvas"), liveHistory.slice(-180));
 
-    if (guidedCaptureActive) {
-      guidedCaptureSamples.push(s);
-    }
+    if (guidedCaptureActive) guidedCaptureSamples.push(s);
 
     if (browserAngleTracker && (activeEngine === "browser_sim" || activeEngine === "webserial")) {
       const at = browserAngleTracker.update(s);
@@ -347,6 +689,9 @@
 
   function triggerDisconnectAlert(msg) {
     disconnectNotified = true;
+    safetyConfirmedByUser = false;
+    currentArmState = "unknown";
+    syncSafetyStatusUI();
     $("disconnectText").textContent = msg;
     $("disconnectBanner").classList.remove("hidden");
     setBadge($("wsLiveIndicator"), "red", "Disconnected");
@@ -384,7 +729,7 @@
     };
     liveWs.onclose = () => {
       if (isConnected && activeEngine === "local_ws") {
-        triggerDisconnectAlert("DISCONNECT WARNING: WebSocket connection to local backend lost.");
+        triggerDisconnectAlert("DISCONNECT WARNING: Live connection lost.");
       }
     };
   }
@@ -392,20 +737,26 @@
   async function connectLive() {
     $("mismatchBanner").classList.add("hidden");
     $("disconnectBanner").classList.add("hidden");
-    const setup = gatherSetupFromModal();
+    const setup = getActiveProfile();
+    setup.simulated_firmware_override = $("simFwOverride").value || null;
+    drone3d.setDroneType(setup.drone_type);
+
     liveHistory = [];
     guidedCaptureSamples = [];
     guidedCaptureActive = false;
     browserAngleTracker = null;
     browserCalibration = { calibrated: false, gyro_bias_dps: [0, 0, 0], accel_offset_deg: [0, 0] };
-    liveSessionSummary = createEmptyLiveSummary(setup);
+    safetyConfirmedByUser = false;
 
     if (activeMode === "simulator") {
       activeEngine = "browser_sim";
       browserSim = new window.GyroLiveEngine.BrowserSimulator(setup.firmware, setup.simulated_firmware_override, 50.0);
+      browserSim.setArmMode($("simArmSelect").value || "disarmed");
       const probe = browserSim.connect();
       if (!probe.connected || probe.blocked) {
         isConnected = false;
+        currentArmState = "unknown";
+        syncSafetyStatusUI();
         $("mismatchText").textContent = probe.details;
         $("mismatchBanner").classList.remove("hidden");
         $("liveConnectionStatus").textContent = `Blocked: ${probe.details}`;
@@ -413,6 +764,9 @@
         return;
       }
       isConnected = true;
+      currentArmState = browserSim.armMode;
+      liveSessionSummary = createEmptyLiveSummary(setup);
+      syncSafetyStatusUI();
       $("liveConnectionStatus").textContent = probe.details;
       $("btnLiveConnect").classList.add("hidden");
       $("btnLiveDisconnect").classList.remove("hidden");
@@ -424,19 +778,21 @@
       return;
     }
 
-    // Live Hardware Mode: choose Browser Web Serial vs Local Backend
-    const transport = $("liveTransportSelect").value;
-    if (transport === "webserial" && setup.connection !== "wifi") {
+    // Live Hardware Mode: browser port picker online, or local serial/Wi-Fi on localhost
+    const useBrowserPortPicker = !showLocalHostControls || $("liveTransportSelect").value === "webserial";
+    if (useBrowserPortPicker && setup.connection !== "wifi") {
       activeEngine = "webserial";
       webSerialClient = new window.GyroWebSerial.WebSerialIMUClient({
         firmware: setup.firmware,
-        baudRate: setup.baudrate || 115200,
+        baudRate: setup.baudrate || "auto",
         onSample: handleIncomingSample,
         onDisconnect: triggerDisconnectAlert,
       });
       const probe = await webSerialClient.connect();
       if (!probe.connected || probe.blocked) {
         isConnected = false;
+        currentArmState = "unknown";
+        syncSafetyStatusUI();
         $("mismatchText").textContent = probe.details;
         $("mismatchBanner").classList.remove("hidden");
         $("liveConnectionStatus").textContent = `Blocked: ${probe.details}`;
@@ -444,6 +800,9 @@
         return;
       }
       isConnected = true;
+      currentArmState = webSerialClient.armState || "unknown";
+      liveSessionSummary = createEmptyLiveSummary(setup);
+      syncSafetyStatusUI();
       $("liveConnectionStatus").textContent = probe.details;
       $("btnLiveConnect").classList.add("hidden");
       $("btnLiveDisconnect").classList.remove("hidden");
@@ -451,7 +810,7 @@
       return;
     }
 
-    // Local Backend Serial / ESP32 Wi-Fi fallback (when running locally)
+    // Localhost Serial / ESP32 Wi-Fi backend fallback
     activeEngine = "local_ws";
     const res = await fetch("/api/live/connect", {
       method: "POST",
@@ -461,6 +820,8 @@
     const data = await res.json();
     if (!res.ok || data.blocked || !data.connected) {
       isConnected = false;
+      currentArmState = "unknown";
+      syncSafetyStatusUI();
       const errMsg = data.detail || data.probe?.details || "Connection blocked.";
       $("mismatchText").textContent = errMsg;
       $("mismatchBanner").classList.remove("hidden");
@@ -469,6 +830,9 @@
       return;
     }
     isConnected = true;
+    currentArmState = "unknown";
+    liveSessionSummary = createEmptyLiveSummary(setup);
+    syncSafetyStatusUI();
     $("liveConnectionStatus").textContent = data.probe.details;
     $("btnLiveConnect").classList.add("hidden");
     $("btnLiveDisconnect").classList.remove("hidden");
@@ -498,6 +862,12 @@
     }
 
     isConnected = false;
+    currentArmState = "unknown";
+    safetyConfirmedByUser = false;
+    $("chkPropsOff").checked = false;
+    $("chkBatteryOut").checked = false;
+    syncSafetyStatusUI();
+
     $("btnLiveConnect").classList.remove("hidden");
     $("btnLiveDisconnect").classList.add("hidden");
     $("liveConnectionStatus").textContent = "Disconnected";
@@ -518,6 +888,10 @@
       disconnectNotified = false;
       $("disconnectBanner").classList.add("hidden");
     }
+    const armMode = $("simArmSelect").value || "disarmed";
+    browserSim.setArmMode(armMode);
+    currentArmState = armMode;
+    syncSafetyStatusUI();
   }
 
   function renderGuidedPrompt(dir) {
@@ -526,7 +900,7 @@
     const info = TILT_INFO[dir];
     $("guidedStepLabel").textContent = info.label;
     $("guidedStepHint").textContent = info.hint;
-    $("guidedArrowSvg").innerHTML = `<svg width="44" height="44" viewBox="0 0 54 54"><path d="${info.arrow}" fill="none" stroke="#38bdf8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    $("guidedArrowSvg").innerHTML = `<svg width="44" height="44" viewBox="0 0 54 54"><path d="${info.arrow}" fill="none" stroke="#0A4FD8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   }
 
   function speak(text) {
@@ -536,14 +910,15 @@
     }
   }
 
-  // ---------------- CSV ANALYSIS (FASTAPI STATELESS) ----------------
+  // ---------------- CSV ANALYSIS ----------------
   function getActiveThresholdsYaml() {
     return localStorage.getItem(THRESHOLDS_KEY) || "";
   }
 
   async function runCsvAnalysis(useSample) {
+    const active = getActiveProfile();
     const fd = new FormData();
-    const droneName = $("setupDroneName").value.trim() || "MyQuad-01";
+    const droneName = active.drone_name || "MyQuad-01";
     fd.append("drone_name", droneName);
     const rpm = Number($("csvRpm").value);
     const blades = Number($("csvBlades").value);
@@ -660,9 +1035,9 @@
     if (!lastCsvReport) return;
     const d = lastCsvReport;
     const markers = [];
-    if (d.mechanical.rotor_freq_hz) markers.push({ x: d.mechanical.rotor_freq_hz, label: `1X (${d.mechanical.rotor_freq_hz.toFixed(1)}Hz)`, color: "#f8fafc", yOffset: 48 });
-    if (d.mechanical.rotor_2x_hz) markers.push({ x: d.mechanical.rotor_2x_hz, label: `2X (${d.mechanical.rotor_2x_hz.toFixed(1)}Hz)`, color: "#94a3b8", yOffset: 76 });
-    if (d.mechanical.bpf_hz) markers.push({ x: d.mechanical.bpf_hz, label: `BPF (${d.mechanical.bpf_hz.toFixed(1)}Hz)`, color: "#f472b6", yOffset: 48 });
+    if (d.mechanical.rotor_freq_hz) markers.push({ x: d.mechanical.rotor_freq_hz, label: `1X (${d.mechanical.rotor_freq_hz.toFixed(1)}Hz)`, color: "#111111", yOffset: 48 });
+    if (d.mechanical.rotor_2x_hz) markers.push({ x: d.mechanical.rotor_2x_hz, label: `2X (${d.mechanical.rotor_2x_hz.toFixed(1)}Hz)`, color: "#64748B", yOffset: 76 });
+    if (d.mechanical.bpf_hz) markers.push({ x: d.mechanical.bpf_hz, label: `BPF (${d.mechanical.bpf_hz.toFixed(1)}Hz)`, color: "#DB2777", yOffset: 48 });
 
     const mode = document.querySelector('input[name="specMode"]:checked').value;
     const logY = $("chkLogScale").checked;
@@ -707,8 +1082,9 @@
 
   async function downloadCsvPdfStateless() {
     if (!lastCsvRequestState) { alert("Run a CSV analysis first."); return; }
+    const active = getActiveProfile();
     const fd = new FormData();
-    const droneName = $("setupDroneName").value.trim() || lastCsvRequestState.drone_name || "MyQuad-01";
+    const droneName = active.drone_name || lastCsvRequestState.drone_name || "MyQuad-01";
     fd.append("drone_name", droneName);
     if (lastCsvRequestState.rpm > 0) fd.append("rpm", String(lastCsvRequestState.rpm));
     if (lastCsvRequestState.blade_count > 0) fd.append("blade_count", String(lastCsvRequestState.blade_count));
@@ -735,8 +1111,8 @@
   }
 
   async function downloadLivePdfPayload(summaryObj, sampleList) {
-    const summary = summaryObj || liveSessionSummary || createEmptyLiveSummary(gatherSetupFromModal());
-    const droneName = summary.drone_name || $("setupDroneName").value.trim() || "MyQuad-01";
+    const summary = summaryObj || liveSessionSummary || createEmptyLiveSummary(getActiveProfile());
+    const droneName = summary.drone_name || getActiveProfile().drone_name || "MyQuad-01";
     const res = await fetch("/api/live/report/pdf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -758,7 +1134,16 @@
   }
 
   // ---------------- EVENT WIRING ----------------
-  $("btnNavHome").onclick = () => showView("home");
+  document.querySelectorAll("[data-nav-home]").forEach(btn => {
+    btn.onclick = () => showView("home");
+  });
+  $("brandHomeLink").onclick = () => showView("home");
+
+  $("btnNewTest").onclick = resetAllTestResultsKeepProfile;
+  document.querySelectorAll("[data-new-test]").forEach(btn => {
+    btn.onclick = resetAllTestResultsKeepProfile;
+  });
+
   $("cardLiveTest").onclick = () => showView("live");
   $("cardUploadCsv").onclick = () => showView("csv");
   $("cardSimulator").onclick = () => showView("simulator");
@@ -768,23 +1153,104 @@
     renderBrowserHistory();
   };
 
-  $("btnOpenSetup").onclick = () => $("setupModal").classList.remove("hidden");
-  $("btnHomeChangeSetup").onclick = () => $("setupModal").classList.remove("hidden");
+  // Profile actions: Add, Edit, Delete, Export, Import
+  $("btnOpenSetup").onclick = () => openSetupModalForProfile(getActiveProfile(), false);
+  $("btnAddProfile").onclick = () => openSetupModalForProfile(
+    normalizeLegacySetup({ company_name: getActiveProfile().company_name, drone_name: `Drone-${profiles.length + 1}` }),
+    true
+  );
+  $("btnEditActiveProfile").onclick = () => openSetupModalForProfile(getActiveProfile(), false);
+  $("btnDeleteActiveProfile").onclick = async () => {
+    const active = getActiveProfile();
+    if (profiles.length <= 1) {
+      const reset = normalizeLegacySetup({ drone_name: "MyQuad-01" });
+      profiles = [reset];
+      await applyProfileToApp(reset, true);
+      return;
+    }
+    profiles = profiles.filter(p => p.profile_id !== active.profile_id);
+    await applyProfileToApp(profiles[0], true);
+  };
+  $("btnExportProfiles").onclick = () => {
+    const payload = { version: 1, exported_at: new Date().toISOString(), profiles };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const day = new Date().toISOString().slice(0, 10);
+    triggerBlobDownload(blob, `gyrocheck_drone_profiles_${day}.json`);
+  };
+  $("btnImportProfiles").onclick = () => $("profilesImportInput").click();
+  $("profilesImportInput").onchange = async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.profiles) ? parsed.profiles : null);
+      if (!arr || !arr.length) throw new Error("No drone profiles found in JSON.");
+      const imported = arr.map(item => normalizeLegacySetup({ ...item, profile_id: item.profile_id || genId() }));
+      const byId = new Map(profiles.map(p => [p.profile_id, p]));
+      for (const p of imported) byId.set(p.profile_id, p);
+      profiles = Array.from(byId.values());
+      await applyProfileToApp(imported[0], true);
+    } catch (err) {
+      alert(`Could not import profiles: ${err?.message || err}`);
+    } finally {
+      $("profilesImportInput").value = "";
+    }
+  };
+
   $("btnCloseSetup").onclick = () => $("setupModal").classList.add("hidden");
+  $("btnCancelSetup").onclick = () => $("setupModal").classList.add("hidden");
   $("setupFirmware").onchange = applyValidSetupConstraints;
+  $("setupBoard").onchange = applyValidSetupConstraints;
   $("setupConnection").onchange = applyValidSetupConstraints;
   $("btnRefreshPorts").onclick = async () => {
     const res = await fetch("/api/ports");
     const d = await res.json();
-    populatePortList(d.ports, $("setupPortSelect").value);
+    populatePortList(d.ports || [], $("setupPortSelect").value);
   };
   $("btnSaveSetup").onclick = saveSetupFromModal;
   $("btnCopySketch").onclick = () => navigator.clipboard?.writeText($("esp32SketchText").textContent);
+
+  // Safety Confirmation Modal
+  $("btnSafetyStatus").onclick = () => {
+    syncSafetyStatusUI();
+    $("safetyModal").classList.remove("hidden");
+  };
+  $("btnCloseSafety").onclick = () => $("safetyModal").classList.add("hidden");
+  $("chkPropsOff").onchange = syncSafetyStatusUI;
+  $("chkBatteryOut").onchange = syncSafetyStatusUI;
+  $("btnConfirmSafe").onclick = () => {
+    if (!isConnected || currentArmState === "armed") return;
+    if ($("chkPropsOff").checked && $("chkBatteryOut").checked) {
+      safetyConfirmedByUser = true;
+      syncSafetyStatusUI();
+      $("safetyModal").classList.add("hidden");
+    }
+  };
+  $("btnResetSafetyConfirm").onclick = () => {
+    safetyConfirmedByUser = false;
+    $("chkPropsOff").checked = false;
+    $("chkBatteryOut").checked = false;
+    syncSafetyStatusUI();
+  };
+
+  // 3D Viewer Reset & Shift+Arrows Keyboard Orbit
+  $("btnReset3dView").onclick = () => drone3d.resetView();
+  window.addEventListener("keydown", (e) => {
+    if (!e.shiftKey) return;
+    if (activeMode !== "live" && activeMode !== "simulator") return;
+    const tag = document.activeElement?.tagName || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); drone3d.nudgeCamera(-10, 0); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); drone3d.nudgeCamera(10, 0); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); drone3d.nudgeCamera(0, -10); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); drone3d.nudgeCamera(0, 10); }
+  });
 
   $("btnLiveConnect").onclick = connectLive;
   $("btnLiveDisconnect").onclick = disconnectLive;
   $("simMotionSelect").onchange = pushSimControl;
   $("simFaultSelect").onchange = pushSimControl;
+  $("simArmSelect").onchange = pushSimControl;
   ["simPoseRoll", "simPosePitch", "simPoseYaw"].forEach(id => {
     const applyPose = () => {
       $("simMotionSelect").value = "manual_pose";
@@ -795,7 +1261,7 @@
   });
 
   $("btnCalibrate").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone IMU first."); return; }
+    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/calibrate", { method: "POST" });
       const d = await res.json();
@@ -821,7 +1287,7 @@
   });
 
   $("btnStartTiltStep").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone IMU first."); return; }
+    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
     if (activeEngine === "local_ws") {
       const res = await fetch(`/api/live/guided-tilt/start?direction=${selectedTiltDir}`, { method: "POST" });
       if (!res.ok) { alert((await res.json()).detail); return; }
@@ -869,7 +1335,7 @@
   };
 
   $("btnStartAngleTest").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone IMU first."); return; }
+    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
     const axis = $("angleAxis").value;
     const target = Number($("angleTarget").value);
     const tol = Number($("angleTolerance").value);
@@ -956,9 +1422,7 @@
     const d = await res.json();
     if (res.ok) {
       localStorage.setItem(THRESHOLDS_KEY, yamlText);
-      $("thresholdsSaveStatus").textContent = d.persisted === "browser_only"
-        ? "Thresholds validated and saved in browser storage (read-only serverless environment)."
-        : "Thresholds saved to browser storage and config/thresholds.yaml.";
+      $("thresholdsSaveStatus").textContent = "Diagnostic thresholds validated and saved.";
     } else {
       $("thresholdsSaveStatus").textContent = d.detail || "Save failed";
     }

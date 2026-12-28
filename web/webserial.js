@@ -2,11 +2,8 @@
  * Browser Web Serial API read-only protocol client for Betaflight MSP,
  * INAV MSP, MAVLink (ArduPilot / PX4), and Custom Serial streams.
  *
- * All adapters normalize into canonical aerospace FRD:
- *   - gx, gy, gz (deg/s): +roll right, +pitch nose-up, +yaw clockwise
- *   - ax, ay, az (m/s^2): specific force (level upright: 0, 0, -9.80665)
- *   - roll_deg, pitch_deg, yaw_deg (deg): +roll right, +pitch nose-up, +yaw CW
- *   - arm_state: "armed" | "disarmed" | "unknown"
+ * Uses a single non-overlapping ReadableStream reader loop to prevent
+ * stream-lock / auto-baud connection errors across controllers.
  */
 (function (root) {
   const GRAVITY = 9.80665;
@@ -29,13 +26,13 @@
   };
 
   const MAV_CRC_EXTRA = {
-    0: 50,    // HEARTBEAT
-    26: 170,  // SCALED_IMU
-    27: 144,  // RAW_IMU
-    30: 39,   // ATTITUDE
-    66: 148,  // REQUEST_DATA_STREAM
-    105: 93,  // HIGHRES_IMU
-    116: 76,  // SCALED_IMU2
+    0: 50,
+    26: 170,
+    27: 144,
+    30: 39,
+    66: 148,
+    105: 93,
+    116: 76,
   };
 
   const MPU_ACCEL_LSB = { 0: 16384.0, 1: 8192.0, 2: 4096.0, 3: 2048.0 };
@@ -43,6 +40,10 @@
 
   function wrapAngle180(deg) {
     return ((((deg + 180.0) % 360.0) + 360.0) % 360.0) - 180.0;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function complementaryStep(prev, gx, gy, gz, ax, ay, az, dtS) {
@@ -62,7 +63,7 @@
 
   function detectFirmwareMismatch(selectedFirmware, detectedFirmware) {
     if (!detectedFirmware) {
-      return { matched: false, message: "Could not detect target firmware identity. Testing blocked for safety." };
+      return { matched: false, message: "Could not detect target firmware identity. Check wiring, baud rate, or controller power." };
     }
     const customSet = new Set(["custom_serial", "custom_esp32"]);
     if (customSet.has(selectedFirmware) && customSet.has(detectedFirmware)) {
@@ -432,7 +433,7 @@
     return { firmware: null, sample: null, armState: null };
   }
 
-  // ---------------- BROWSER SERIAL CLIENT (WITH AUTO BAUD) ----------------
+  // ---------------- BROWSER SERIAL CLIENT (WITH NON-OVERLAPPING READER + AUTO BAUD) ----------------
   class WebSerialIMUClient {
     constructor({ firmware, baudRate = "auto", onSample, onDisconnect }) {
       this.firmware = firmware;
@@ -454,8 +455,8 @@
       this.lastImuT = performance.now();
       this.lastTextSampleT = performance.now();
       this._pollTimer = null;
-      this._lastStatusPoll = 0;
       this._onNavDisconnect = null;
+      this._pendingRead = null;
     }
 
     static isSupported() {
@@ -470,6 +471,7 @@
     }
 
     async _closeStreamOnly() {
+      this._pendingRead = null;
       try { await this.reader?.cancel(); } catch (_) {}
       try { this.reader?.releaseLock(); } catch (_) {}
       try { this.writer?.releaseLock(); } catch (_) {}
@@ -483,7 +485,7 @@
         return {
           connected: false,
           blocked: true,
-          details: "USB connection requires Chrome or Edge on desktop.",
+          details: "Direct browser USB port access requires desktop Chrome or Edge.",
         };
       }
 
@@ -506,28 +508,34 @@
       navigator.serial.addEventListener("disconnect", this._onNavDisconnect);
 
       const bauds = this._getCandidateBauds();
-      const timeoutPerBaud = bauds.length > 1 ? 950 : 2600;
+      const isCustom = this.firmware === "custom_serial" || this.firmware === "custom_esp32";
+      const timeoutPerBaud = bauds.length > 1 ? (isCustom ? 1350 : 950) : 2800;
       let probe = { matched: false, detected: null, message: "No telemetry received." };
 
       for (const b of bauds) {
         this.baudRate = b;
         this.queue = [];
         this.textBuf = "";
+        this._pendingRead = null;
         this.running = true;
         try {
+          if (this.port.readable || this.port.writable) {
+            await this._closeStreamOnly();
+            await sleepMs(100);
+          }
           await this.port.open({ baudRate: b });
           this.writer = this.port.writable ? this.port.writable.getWriter() : null;
           this.reader = this.port.readable ? this.port.readable.getReader() : null;
         } catch (err) {
           await this._closeStreamOnly();
           probe = { matched: false, detected: null, message: `Port open failed @ ${b}: ${err?.message || err}` };
+          await sleepMs(120);
           continue;
         }
 
         probe = await this._probeFirmware(timeoutPerBaud);
         if (probe.matched) break;
 
-        // If controller affirmatively answered a DIFFERENT firmware, stop immediately & block
         if (probe.detected) {
           await this.disconnect();
           return {
@@ -538,6 +546,7 @@
           };
         }
         await this._closeStreamOnly();
+        await sleepMs(120);
       }
 
       if (!probe.matched) {
@@ -556,12 +565,13 @@
 
       this._startReadLoop();
       if (this.firmware === "betaflight" || this.firmware === "inav") {
+        let lastStatusPoll = 0;
         this._pollTimer = setInterval(async () => {
           if (!this.running || !this.writer) return;
           try {
             const now = performance.now();
-            if (now - this._lastStatusPoll >= 300) {
-              this._lastStatusPoll = now;
+            if (now - lastStatusPoll >= 300) {
+              lastStatusPoll = now;
               await this.writer.write(buildMspRequest(MSP_STATUS));
             }
             await this.writer.write(buildMspRequest(MSP_RAW_IMU));
@@ -579,144 +589,173 @@
       };
     }
 
+    async _sendProbeRequest() {
+      const isMsp = this.firmware === "betaflight" || this.firmware === "inav";
+      if (!this.writer) return;
+      try {
+        if (isMsp) {
+          await this.writer.write(buildMspRequest(MSP_FC_VARIANT));
+          await this.writer.write(buildMspRequest(MSP_STATUS));
+        } else if (this.firmware === "custom_serial" || this.firmware === "custom_esp32") {
+          await this.writer.write(new TextEncoder().encode("HELLO?\n"));
+        }
+      } catch (_) {}
+    }
+
     async _probeFirmware(timeoutMs) {
-      const deadline = performance.now() + timeoutMs;
+      const start = performance.now();
+      const deadline = start + timeoutMs;
       let detected = null;
+      let reQueried = false;
       const isMsp = this.firmware === "betaflight" || this.firmware === "inav";
       const isMav = this.firmware === "ardupilot" || this.firmware === "px4";
 
-      if (isMsp && this.writer) {
-        await this.writer.write(buildMspRequest(MSP_FC_VARIANT));
-        await this.writer.write(buildMspRequest(MSP_STATUS));
-      } else if ((this.firmware === "custom_serial" || this.firmware === "custom_esp32") && this.writer) {
-        await this.writer.write(new TextEncoder().encode("HELLO?\n"));
-      }
+      await this._sendProbeRequest();
+      this._pendingRead = null;
 
       while (performance.now() < deadline && this.running && this.reader) {
-        const readPromise = this.reader.read();
-        const timerPromise = new Promise((r) => setTimeout(() => r({ timeout: true }), 220));
-        const res = await Promise.race([readPromise, timerPromise]);
-        if (res && res.done) break;
-        if (res && res.value) {
-          if (isMsp) {
-            for (const b of res.value) this.queue.push(b);
-            for (const f of parseMspFrames(this.queue)) {
-              if (f.cmd === MSP_FC_VARIANT) detected = decodeMspFcVariant(f.payload);
-              else if (f.cmd === MSP_STATUS) this.armState = decodeMspStatusArmed(f.payload);
-            }
-          } else if (isMav) {
-            for (const b of res.value) this.queue.push(b);
-            for (const f of parseMavlinkFrames(this.queue)) {
-              if (f.msgId === 0) {
-                const hb = decodeMavlinkHeartbeat(f.payload);
-                detected = hb.firmware;
-                this.armState = hb.arm_state;
-                if (this.writer) {
+        if (!reQueried && performance.now() - start >= Math.min(550, timeoutMs * 0.45)) {
+          reQueried = true;
+          await this._sendProbeRequest();
+        }
+        if (!this._pendingRead) {
+          this._pendingRead = this.reader.read();
+        }
+        const rem = Math.max(40, Math.min(200, deadline - performance.now()));
+        const res = await Promise.race([
+          this._pendingRead.then((v) => ({ kind: "read", v })).catch((err) => ({ kind: "err", err })),
+          sleepMs(rem).then(() => ({ kind: "tick" })),
+        ]);
+        if (res.kind === "tick") continue;
+        this._pendingRead = null;
+        if (res.kind === "err" || !res.v || res.v.done) break;
+        const val = res.v.value;
+        if (!val) continue;
+
+        if (isMsp) {
+          for (const b of val) this.queue.push(b);
+          for (const f of parseMspFrames(this.queue)) {
+            if (f.cmd === MSP_FC_VARIANT) detected = decodeMspFcVariant(f.payload);
+            else if (f.cmd === MSP_STATUS) this.armState = decodeMspStatusArmed(f.payload);
+          }
+        } else if (isMav) {
+          for (const b of val) this.queue.push(b);
+          for (const f of parseMavlinkFrames(this.queue)) {
+            if (f.msgId === 0) {
+              const hb = decodeMavlinkHeartbeat(f.payload);
+              detected = hb.firmware;
+              this.armState = hb.arm_state;
+              if (this.writer) {
+                try {
                   await this.writer.write(buildMavlinkRequestDataStream(f.sysId, f.compId, 1, 50, 0));
                   await this.writer.write(buildMavlinkRequestDataStream(f.sysId, f.compId, 10, 50, 1));
-                }
-                break;
+                } catch (_) {}
               }
-            }
-          } else {
-            this.textBuf += new TextDecoder().decode(res.value);
-            const lines = this.textBuf.split("\n");
-            this.textBuf = lines.pop() || "";
-            for (const ln of lines) {
-              const parsed = parseEsp32Line(ln, this.lastAtt, 0.02);
-              if (parsed.armState) this.armState = parsed.armState;
-              if (parsed.firmware) {
-                detected = parsed.firmware;
-                break;
-              }
+              break;
             }
           }
-          if (detected) break;
+        } else {
+          this.textBuf += new TextDecoder().decode(val);
+          const lines = this.textBuf.split("\n");
+          this.textBuf = lines.pop() || "";
+          for (const ln of lines) {
+            const parsed = parseEsp32Line(ln, this.lastAtt, 0.02);
+            if (parsed.armState) this.armState = parsed.armState;
+            if (parsed.firmware) {
+              detected = parsed.firmware;
+              break;
+            }
+          }
         }
+        if (detected) break;
       }
 
       const check = detectFirmwareMismatch(this.firmware, detected);
       return { matched: check.matched, detected, message: check.message };
     }
 
-    async _startReadLoop() {
+    _processChunk(value) {
       const isMsp = this.firmware === "betaflight" || this.firmware === "inav";
       const isMav = this.firmware === "ardupilot" || this.firmware === "px4";
 
+      if (isMsp) {
+        for (const b of value) this.queue.push(b);
+        for (const f of parseMspFrames(this.queue)) {
+          if (f.cmd === MSP_STATUS) this.armState = decodeMspStatusArmed(f.payload);
+          else if (f.cmd === MSP_RAW_IMU) this.lastImu = decodeMspRawImu(f.payload);
+          else if (f.cmd === MSP_ATTITUDE) { this.lastAtt = decodeMspAttitude(f.payload); this.hasAtt = true; }
+          if (this.lastImu && this.hasAtt) {
+            this.onSample?.({
+              time_s: (performance.now() - this.t0) / 1000.0,
+              ...this.lastImu,
+              ...this.lastAtt,
+              source: `${this.firmware}_msp`,
+              has_attitude: true,
+              arm_state: this.armState,
+            });
+          }
+        }
+      } else if (isMav) {
+        for (const b of value) this.queue.push(b);
+        for (const f of parseMavlinkFrames(this.queue)) {
+          let emit = false;
+          if (f.msgId === 0) {
+            this.armState = decodeMavlinkHeartbeat(f.payload).arm_state;
+          } else if (f.msgId === 105) { this.lastImu = decodeMavlinkHighresImu(f.payload); emit = true; }
+          else if (f.msgId === 26 || f.msgId === 116) { this.lastImu = decodeMavlinkScaledImu(f.payload); emit = true; }
+          else if (f.msgId === 27 && !this.lastImu) { this.lastImu = decodeMavlinkRawImu(f.payload); emit = true; }
+          else if (f.msgId === 30) { this.lastAtt = decodeMavlinkAttitude(f.payload); this.hasAtt = true; }
+
+          if (emit && this.lastImu) {
+            const now = performance.now();
+            const dt = Math.max(0.002, Math.min(0.2, (now - this.lastImuT) / 1000.0));
+            this.lastImuT = now;
+            if (!this.hasAtt) {
+              this.lastAtt = complementaryStep(
+                this.lastAtt, this.lastImu.gx, this.lastImu.gy, this.lastImu.gz,
+                this.lastImu.ax, this.lastImu.ay, this.lastImu.az, dt
+              );
+            }
+            this.onSample?.({
+              time_s: (now - this.t0) / 1000.0,
+              ...this.lastImu,
+              ...this.lastAtt,
+              source: `mavlink_${this.firmware}`,
+              has_attitude: this.hasAtt,
+              arm_state: this.armState,
+            });
+          }
+        }
+      } else {
+        this.textBuf += new TextDecoder().decode(value);
+        const lines = this.textBuf.split("\n");
+        this.textBuf = lines.pop() || "";
+        for (const ln of lines) {
+          const now = performance.now();
+          const dt = Math.max(0.002, Math.min(0.2, (now - this.lastTextSampleT) / 1000.0));
+          const parsed = parseEsp32Line(ln, this.lastAtt, dt);
+          if (parsed.armState) this.armState = parsed.armState;
+          if (parsed.sample) {
+            this.lastTextSampleT = now;
+            this.lastAtt = { roll_deg: parsed.sample.roll_deg, pitch_deg: parsed.sample.pitch_deg, yaw_deg: parsed.sample.yaw_deg };
+            if (parsed.sample.arm_state === "unknown") parsed.sample.arm_state = this.armState;
+            this.onSample?.(parsed.sample);
+          }
+        }
+      }
+    }
+
+    async _startReadLoop() {
       try {
         while (this.running && this.reader) {
-          const { value, done } = await this.reader.read();
+          const pending = this._pendingRead || this.reader.read();
+          this._pendingRead = null;
+          const { value, done } = await pending;
           if (done) {
             if (this.running) this.onDisconnect?.("DISCONNECT WARNING: USB serial stream closed.");
             break;
           }
-          if (!value) continue;
-
-          if (isMsp) {
-            for (const b of value) this.queue.push(b);
-            for (const f of parseMspFrames(this.queue)) {
-              if (f.cmd === MSP_STATUS) this.armState = decodeMspStatusArmed(f.payload);
-              else if (f.cmd === MSP_RAW_IMU) this.lastImu = decodeMspRawImu(f.payload);
-              else if (f.cmd === MSP_ATTITUDE) { this.lastAtt = decodeMspAttitude(f.payload); this.hasAtt = true; }
-              if (this.lastImu && this.hasAtt) {
-                this.onSample?.({
-                  time_s: (performance.now() - this.t0) / 1000.0,
-                  ...this.lastImu,
-                  ...this.lastAtt,
-                  source: `${this.firmware}_msp`,
-                  has_attitude: true,
-                  arm_state: this.armState,
-                });
-              }
-            }
-          } else if (isMav) {
-            for (const b of value) this.queue.push(b);
-            for (const f of parseMavlinkFrames(this.queue)) {
-              let emit = false;
-              if (f.msgId === 0) {
-                this.armState = decodeMavlinkHeartbeat(f.payload).arm_state;
-              } else if (f.msgId === 105) { this.lastImu = decodeMavlinkHighresImu(f.payload); emit = true; }
-              else if (f.msgId === 26 || f.msgId === 116) { this.lastImu = decodeMavlinkScaledImu(f.payload); emit = true; }
-              else if (f.msgId === 27 && !this.lastImu) { this.lastImu = decodeMavlinkRawImu(f.payload); emit = true; }
-              else if (f.msgId === 30) { this.lastAtt = decodeMavlinkAttitude(f.payload); this.hasAtt = true; }
-
-              if (emit && this.lastImu) {
-                const now = performance.now();
-                const dt = Math.max(0.002, Math.min(0.2, (now - this.lastImuT) / 1000.0));
-                this.lastImuT = now;
-                if (!this.hasAtt) {
-                  this.lastAtt = complementaryStep(
-                    this.lastAtt, this.lastImu.gx, this.lastImu.gy, this.lastImu.gz,
-                    this.lastImu.ax, this.lastImu.ay, this.lastImu.az, dt
-                  );
-                }
-                this.onSample?.({
-                  time_s: (now - this.t0) / 1000.0,
-                  ...this.lastImu,
-                  ...this.lastAtt,
-                  source: `mavlink_${this.firmware}`,
-                  has_attitude: this.hasAtt,
-                  arm_state: this.armState,
-                });
-              }
-            }
-          } else {
-            this.textBuf += new TextDecoder().decode(value);
-            const lines = this.textBuf.split("\n");
-            this.textBuf = lines.pop() || "";
-            for (const ln of lines) {
-              const now = performance.now();
-              const dt = Math.max(0.002, Math.min(0.2, (now - this.lastTextSampleT) / 1000.0));
-              const parsed = parseEsp32Line(ln, this.lastAtt, dt);
-              if (parsed.armState) this.armState = parsed.armState;
-              if (parsed.sample) {
-                this.lastTextSampleT = now;
-                this.lastAtt = { roll_deg: parsed.sample.roll_deg, pitch_deg: parsed.sample.pitch_deg, yaw_deg: parsed.sample.yaw_deg };
-                if (parsed.sample.arm_state === "unknown") parsed.sample.arm_state = this.armState;
-                this.onSample?.(parsed.sample);
-              }
-            }
-          }
+          if (value) this._processChunk(value);
         }
       } catch (err) {
         if (this.running) {

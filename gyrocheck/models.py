@@ -212,10 +212,11 @@ class CanonicalIMUSample:
 class DroneSetupRequest(BaseModel):
     """Validated user configuration for company, drone profile, firmware, board, and link."""
 
-    profile_id: str = Field(default="default", max_length=64)
+    profile_id: str = Field(default="browser", max_length=64)
     company_name: str = Field(default="", max_length=80)
-    drone_name: str = Field(default="MyQuad-01", min_length=1, max_length=64)
+    drone_name: str = Field(default="Drone", min_length=1, max_length=64)
     drone_type: DroneType = "quadcopter"
+    other_rotor_count: int | None = Field(default=None, ge=1, le=16)
     firmware: FirmwareType = "ardupilot"
     board: BoardType = "stm32_f4"
     connection: ConnectionType = "usb"
@@ -304,9 +305,11 @@ class LiveSessionSummary:
     connection: str
     company_name: str = ""
     drone_type: str = "quadcopter"
+    other_rotor_count: int | None = None
     detected_firmware: str | None = None
     arm_state: str = "unknown"
     safety_status: str = "red"
+    sample_mode: bool = False
     calibrated: bool = False
     calibration_gyro: SensorCheckOutcome | None = None
     calibration_accel: SensorCheckOutcome | None = None

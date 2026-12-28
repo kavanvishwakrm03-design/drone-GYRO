@@ -1,14 +1,16 @@
-"""Matplotlib diagnostic visual rendering and downloadable PDF report generator."""
+"""Matplotlib diagnostic visual rendering and structured downloadable PDF report generator."""
 
 from __future__ import annotations
 
+import base64
+from datetime import datetime
 import io
 import os
-import tempfile
-import threading
-from datetime import datetime
 from pathlib import Path
 import re
+import tempfile
+import threading
+from typing import Any
 
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "matplotlib"))
 
@@ -33,6 +35,15 @@ DISCLAIMER_TEXT = (
     "certification, flight-release approval, or regulatory compliance sign-off."
 )
 
+GUIDED_DIRECTIONS_ORDER = [
+    ("front", "Tilt Front (Nose Down)"),
+    ("back", "Tilt Back (Nose Up)"),
+    ("left", "Tilt Left (Left Wing Down)"),
+    ("right", "Tilt Right (Right Wing Down)"),
+    ("cw", "Yaw Clockwise"),
+    ("ccw", "Yaw Anticlockwise"),
+]
+
 
 def _safe_pdf_text(text: str) -> str:
     """Ensure strings are Latin-1 safe for built-in PDF Helvetica fonts."""
@@ -44,6 +55,7 @@ def _safe_pdf_text(text: str) -> str:
         "\u2013": "-",
         "\u2022": "*",
         "\u00b1": "+/-",
+        "\u00b0": " deg",
     }
     out = text
     for k, v in replacements.items():
@@ -67,8 +79,57 @@ def _plain_log_formatter(y: float, _pos: int) -> str:
     return f"{y:.0e}"
 
 
+def _decode_data_url_png(data_url: str | None) -> bytes | None:
+    if not data_url or not isinstance(data_url, str):
+        return None
+    raw = data_url.strip()
+    if raw.startswith("data:image/") and "," in raw:
+        raw = raw.split(",", 1)[1]
+    try:
+        decoded = base64.b64decode(raw, validate=False)
+        return decoded if decoded.startswith(b"\x89PNG") else None
+    except Exception:
+        return None
+
+
+def _render_live_trace_chart(samples: list[dict[str, Any]]) -> bytes | None:
+    if not samples or len(samples) < 5:
+        return None
+    t_arr = [float(s["time_s"]) for s in samples]
+    r_arr = [float(s["roll_deg"]) for s in samples]
+    p_arr = [float(s["pitch_deg"]) for s in samples]
+    y_arr = [float(s["yaw_deg"]) for s in samples]
+    gx_arr = [float(s["gx"]) for s in samples]
+    gy_arr = [float(s["gy"]) for s in samples]
+    gz_arr = [float(s["gz"]) for s in samples]
+
+    with _MATPLOTLIB_LOCK:
+        fig = Figure(figsize=(8.0, 4.0), dpi=150, facecolor="#FFFFFF")
+        ax_a, ax_g = fig.subplots(2, 1, sharex=True)
+        ax_a.set_facecolor("#F2F2F0")
+        ax_g.set_facecolor("#F2F2F0")
+
+        ax_a.plot(t_arr, r_arr, label="Roll", linewidth=1.1, color="#17181A")
+        ax_a.plot(t_arr, p_arr, label="Pitch", linewidth=1.1, color="#E8590C")
+        ax_a.plot(t_arr, y_arr, label="Yaw", linewidth=1.0, color="#5C5F66")
+        ax_a.set_ylabel("Attitude (deg)", color="#17181A")
+        ax_a.set_title("Live Test Attitude & Gyro Rate Trace", color="#17181A")
+        ax_a.legend(loc="upper right", fontsize=7.5, ncol=3)
+        ax_a.grid(color="#DADAD6", alpha=0.8)
+
+        ax_g.plot(t_arr, gx_arr, label="gx", linewidth=1.0, color="#17181A")
+        ax_g.plot(t_arr, gy_arr, label="gy", linewidth=1.0, color="#E8590C")
+        ax_g.plot(t_arr, gz_arr, label="gz", linewidth=1.0, color="#5C5F66")
+        ax_g.set_ylabel("Gyro (deg/s)", color="#17181A")
+        ax_g.set_xlabel("Time (s)", color="#17181A")
+        ax_g.legend(loc="upper right", fontsize=7.5, ncol=3)
+        ax_g.grid(color="#DADAD6", alpha=0.8)
+        fig.tight_layout()
+        return _figure_to_png_bytes(fig)
+
+
 def render_summary_charts(report: DiagnosticReportData) -> dict[str, bytes]:
-    """Render compact, high-resolution diagnostic figures as PNG bytes for the PDF."""
+    """Render each CSV diagnostic chart as an individual high-resolution PNG."""
     proc = report.processed
     mech = report.mechanical
     ai = report.ai
@@ -80,82 +141,128 @@ def render_summary_charts(report: DiagnosticReportData) -> dict[str, bytes]:
     ax_spec_obj = proc.axes[top_axis]
 
     with _MATPLOTLIB_LOCK:
-        # 1. Conditioned time series (top accel & gyro axes by RMS)
-        fig1 = Figure(figsize=(8.0, 4.0), dpi=150)
+        # 1. Conditioned time series
+        fig1 = Figure(figsize=(8.0, 3.8), dpi=150, facecolor="#FFFFFF")
         ax1, ax2 = fig1.subplots(2, 1, sharex=True)
-        ax1.plot(t, proc.conditioned_signals[best_a], color="#1f77b4", linewidth=0.7)
-        ax1.set_ylabel(f"{best_a} (m/s^2)")
-        ax1.set_title(f"Conditioned Time Series (Peak RMS Axes: {best_a}, {best_g})")
-        ax1.grid(alpha=0.3)
-
-        ax2.plot(t, proc.conditioned_signals[best_g], color="#d62728", linewidth=0.7)
-        ax2.set_ylabel(f"{best_g} (deg/s)")
-        ax2.set_xlabel("Time (s)")
-        ax2.grid(alpha=0.3)
+        for ax_sub in (ax1, ax2):
+            ax_sub.set_facecolor("#F2F2F0")
+            ax_sub.grid(color="#DADAD6", alpha=0.8)
+        ax1.plot(t, proc.conditioned_signals[best_a], color="#17181A", linewidth=0.75)
+        ax1.set_ylabel(f"{best_a} (m/s^2)", color="#17181A")
+        ax1.set_title(f"Conditioned Time Series (Peak RMS Axes: {best_a}, {best_g})", color="#17181A")
+        ax2.plot(t, proc.conditioned_signals[best_g], color="#E8590C", linewidth=0.75)
+        ax2.set_ylabel(f"{best_g} (deg/s)", color="#17181A")
+        ax2.set_xlabel("Time (s)", color="#17181A")
         fig1.tight_layout()
         time_png = _figure_to_png_bytes(fig1)
 
-        # 2. Welch PSD with rotor 1X and BPF markers (plain tick formatter avoids mathtext)
-        fig2 = Figure(figsize=(8.0, 4.2), dpi=150)
+        # 2. Welch PSD with rotor 1X and BPF markers
+        fig2 = Figure(figsize=(8.0, 4.0), dpi=150, facecolor="#FFFFFF")
         px1, px2 = fig2.subplots(2, 1, sharex=True)
-        for col, clr in [("ax", "#1f77b4"), ("ay", "#2ca02c"), ("az", "#ff7f0e")]:
+        for px in (px1, px2):
+            px.set_facecolor("#F2F2F0")
+            px.grid(color="#DADAD6", alpha=0.8)
+        for col, clr in [("ax", "#17181A"), ("ay", "#5C5F66"), ("az", "#E8590C")]:
             a_obj = proc.axes[col]
             px1.semilogy(a_obj.psd_freqs_hz, np.maximum(a_obj.psd_values, 1e-10), label=col, linewidth=1.0, color=clr)
-        px1.set_ylabel("Accel PSD ((m/s^2)^2/Hz)")
-        px1.set_title("Power Spectral Density (Welch) with Mechanical Markers")
+        px1.set_ylabel("Accel PSD ((m/s^2)^2/Hz)", color="#17181A")
+        px1.set_title("Welch Power Spectral Density (PSD) with Mechanical Markers", color="#17181A")
         px1.yaxis.set_major_formatter(FuncFormatter(_plain_log_formatter))
-        px1.grid(alpha=0.3)
 
-        for col, clr in [("gx", "#d62728"), ("gy", "#9467bd"), ("gz", "#8c564b")]:
+        for col, clr in [("gx", "#2C2F34"), ("gy", "#868A92"), ("gz", "#D14F0A")]:
             g_obj = proc.axes[col]
             px2.semilogy(g_obj.psd_freqs_hz, np.maximum(g_obj.psd_values, 1e-10), label=col, linewidth=1.0, color=clr)
-        px2.set_ylabel("Gyro PSD ((deg/s)^2/Hz)")
-        px2.set_xlabel("Frequency (Hz)")
+        px2.set_ylabel("Gyro PSD ((deg/s)^2/Hz)", color="#17181A")
+        px2.set_xlabel("Frequency (Hz)", color="#17181A")
         px2.yaxis.set_major_formatter(FuncFormatter(_plain_log_formatter))
-        px2.grid(alpha=0.3)
 
         for ax_p in (px1, px2):
             if mech.rotor_freq_hz is not None and mech.rotor_freq_hz < proc.nyquist_hz:
-                ax_p.axvline(mech.rotor_freq_hz, color="#111111", linestyle="--", linewidth=1.1, label=f"1X ({mech.rotor_freq_hz:.1f} Hz)")
+                ax_p.axvline(mech.rotor_freq_hz, color="#17181A", linestyle="--", linewidth=1.1, label=f"1X ({mech.rotor_freq_hz:.1f} Hz)")
             if mech.bpf_hz is not None and mech.bpf_hz < proc.nyquist_hz:
-                ax_p.axvline(mech.bpf_hz, color="#e377c2", linestyle=":", linewidth=1.3, label=f"BPF ({mech.bpf_hz:.1f} Hz)")
+                ax_p.axvline(mech.bpf_hz, color="#E8590C", linestyle=":", linewidth=1.4, label=f"BPF ({mech.bpf_hz:.1f} Hz)")
         px1.legend(loc="upper right", fontsize=7, ncol=2)
         px2.legend(loc="upper right", fontsize=7, ncol=2)
         fig2.tight_layout()
         psd_png = _figure_to_png_bytes(fig2)
 
-        # 3. Spectrogram of highest-RMS axis + AI window timeline
-        fig3 = Figure(figsize=(8.0, 4.3), dpi=150)
-        sp_ax, ai_ax = fig3.subplots(2, 1)
+        # 3. FFT Amplitude Spectrum with rotor 1X and BPF markers
+        fig3 = Figure(figsize=(8.0, 3.9), dpi=150, facecolor="#FFFFFF")
+        fx1, fx2 = fig3.subplots(2, 1, sharex=True)
+        for fx in (fx1, fx2):
+            fx.set_facecolor("#F2F2F0")
+            fx.grid(color="#DADAD6", alpha=0.8)
+        for col, clr in [("ax", "#17181A"), ("ay", "#5C5F66"), ("az", "#E8590C")]:
+            a_obj = proc.axes[col]
+            fx1.plot(a_obj.fft_freqs_hz, a_obj.fft_amplitudes, label=col, linewidth=1.0, color=clr)
+        fx1.set_ylabel("Accel FFT (m/s^2)", color="#17181A")
+        fx1.set_title("FFT Amplitude Spectrum with Mechanical Markers", color="#17181A")
+
+        for col, clr in [("gx", "#2C2F34"), ("gy", "#868A92"), ("gz", "#D14F0A")]:
+            g_obj = proc.axes[col]
+            fx2.plot(g_obj.fft_freqs_hz, g_obj.fft_amplitudes, label=col, linewidth=1.0, color=clr)
+        fx2.set_ylabel("Gyro FFT (deg/s)", color="#17181A")
+        fx2.set_xlabel("Frequency (Hz)", color="#17181A")
+
+        for ax_f in (fx1, fx2):
+            if mech.rotor_freq_hz is not None and mech.rotor_freq_hz < proc.nyquist_hz:
+                ax_f.axvline(mech.rotor_freq_hz, color="#17181A", linestyle="--", linewidth=1.1, label=f"1X ({mech.rotor_freq_hz:.1f} Hz)")
+            if mech.bpf_hz is not None and mech.bpf_hz < proc.nyquist_hz:
+                ax_f.axvline(mech.bpf_hz, color="#E8590C", linestyle=":", linewidth=1.4, label=f"BPF ({mech.bpf_hz:.1f} Hz)")
+        fx1.legend(loc="upper right", fontsize=7, ncol=2)
+        fx2.legend(loc="upper right", fontsize=7, ncol=2)
+        fig3.tight_layout()
+        fft_png = _figure_to_png_bytes(fig3)
+
+        # 4. Spectrogram of highest-RMS axis (Titanium -> Orange)
+        fig4 = Figure(figsize=(8.0, 3.2), dpi=150, facecolor="#FFFFFF")
+        sp_ax = fig4.subplots(1, 1)
+        titanium_cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
+            "titanium_orange", ["#17181A", "#5C5F66", "#B0B3B8", "#E8590C", "#FF922B"]
+        )
         pcm = sp_ax.pcolormesh(
             ax_spec_obj.spec_times_s,
             ax_spec_obj.spec_freqs_hz,
             ax_spec_obj.spec_power_db,
             shading="auto",
-            cmap="viridis",
+            cmap=titanium_cmap,
         )
-        sp_ax.set_ylabel("Freq (Hz)")
-        sp_ax.set_title(f"Spectrogram ({top_axis}) & AI Isolation Forest Window Scores")
+        sp_ax.set_ylabel("Freq (Hz)", color="#17181A")
+        sp_ax.set_xlabel("Time (s)", color="#17181A")
+        sp_ax.set_title(f"STFT Spectrogram ({top_axis}, dB)", color="#17181A")
         if mech.rotor_freq_hz is not None and mech.rotor_freq_hz < proc.nyquist_hz:
-            sp_ax.axhline(mech.rotor_freq_hz, color="white", linestyle="--", linewidth=1.0)
+            sp_ax.axhline(mech.rotor_freq_hz, color="#FFFFFF", linestyle="--", linewidth=1.0)
         if mech.bpf_hz is not None and mech.bpf_hz < proc.nyquist_hz:
-            sp_ax.axhline(mech.bpf_hz, color="cyan", linestyle=":", linewidth=1.1)
-        fig3.colorbar(pcm, ax=sp_ax, label="dB", pad=0.02)
+            sp_ax.axhline(mech.bpf_hz, color="#FFD8A8", linestyle=":", linewidth=1.2)
+        fig4.colorbar(pcm, ax=sp_ax, label="dB", pad=0.02)
+        fig4.tight_layout()
+        spec_png = _figure_to_png_bytes(fig4)
 
+        # 5. AI Isolation Forest Window Scores (Green pass / Red anomaly)
+        fig5 = Figure(figsize=(8.0, 2.9), dpi=150, facecolor="#FFFFFF")
+        ai_ax = fig5.subplots(1, 1)
+        ai_ax.set_facecolor("#F2F2F0")
         win_t = [w.center_s for w in ai.windows]
         win_s = [w.decision_score for w in ai.windows]
-        colors = ["#d62728" if w.is_anomalous else "#2ca02c" for w in ai.windows]
-        ai_ax.plot(win_t, win_s, color="#333333", linewidth=1.0)
-        ai_ax.scatter(win_t, win_s, c=colors, s=22, zorder=3)
-        ai_ax.axhline(0.0, color="#d62728", linestyle="--", linewidth=0.9, label="Anomaly threshold (0.0)")
-        ai_ax.set_ylabel("IF Decision Score")
-        ai_ax.set_xlabel("Time (s)")
-        ai_ax.grid(alpha=0.3)
+        colors = ["#DC2626" if w.is_anomalous else "#059669" for w in ai.windows]
+        ai_ax.plot(win_t, win_s, color="#5C5F66", linewidth=1.0)
+        ai_ax.scatter(win_t, win_s, c=colors, s=24, zorder=3)
+        ai_ax.axhline(0.0, color="#DC2626", linestyle="--", linewidth=0.9, label="Anomaly threshold (0.0)")
+        ai_ax.set_ylabel("IF Decision Score", color="#17181A")
+        ai_ax.set_xlabel("Time (s)", color="#17181A")
+        ai_ax.set_title("AI Isolation Forest Window Anomaly Timeline", color="#17181A")
+        ai_ax.grid(color="#DADAD6", alpha=0.8)
         ai_ax.legend(loc="lower right", fontsize=8)
-        fig3.tight_layout()
-        spec_ai_png = _figure_to_png_bytes(fig3)
+        fig5.tight_layout()
+        ai_png = _figure_to_png_bytes(fig5)
 
-    return {"time": time_png, "psd": psd_png, "spec_ai": spec_ai_png}
+    return {
+        "time": time_png,
+        "psd": psd_png,
+        "fft": fft_png,
+        "spec": spec_png,
+        "ai": ai_png,
+    }
 
 
 def build_report_filename(drone_name: str, report_kind: str = "diagnostic") -> str:
@@ -165,269 +272,190 @@ def build_report_filename(drone_name: str, report_kind: str = "diagnostic") -> s
     return f"GyroCheck_{slug}_{report_kind}_{date_str}.pdf"
 
 
-def generate_pdf_report(
-    report: DiagnosticReportData,
-    dataset_label: str = "Uploaded IMU Telemetry",
-    drone_name: str = "MyQuad-01",
-    live_summary: dict | None = None,
-) -> bytes:
-    """Build a structured, multi-section PDF diagnostic report with charts and disclaimer."""
-    charts = render_summary_charts(report)
-
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=14)
-    pdf.add_page()
-
-    # Header Banner
-    pdf.set_fill_color(17, 24, 39)
-    pdf.rect(0, 0, 210, 28, style="F")
-    pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 15)
-    pdf.set_xy(12, 7)
-    pdf.cell(0, 7, "Drone GyroCheck AI - Diagnostic Report", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.set_font("Helvetica", "", 9.5)
-    pdf.set_x(12)
-    ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    pdf.cell(0, 5, _safe_pdf_text(f"Drone: {drone_name}  |  Dataset: {dataset_label}  |  Date: {ts_str}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Disclaimer Box (explicit non-airworthiness statement)
-    pdf.set_xy(12, 32)
-    pdf.set_fill_color(254, 243, 199)
-    pdf.set_draw_color(217, 119, 6)
-    pdf.set_text_color(120, 53, 15)
-    pdf.set_font("Helvetica", "B", 8.5)
-    pdf.multi_cell(186, 4.5, _safe_pdf_text(DISCLAIMER_TEXT), border=1, fill=True)
-    pdf.ln(3)
-
-    # Verdict Summary Box
-    verdict_colors = {
-        "Normal": ((220, 252, 231), (22, 101, 52)),
-        "Abnormal": ((254, 226, 226), (153, 27, 27)),
-        "Requires inspection": ((254, 249, 195), (133, 77, 14)),
-    }
-    bg_rgb, fg_rgb = verdict_colors.get(report.verdict, ((243, 244, 246), (31, 41, 55)))
-    pdf.set_fill_color(*bg_rgb)
-    pdf.set_text_color(*fg_rgb)
-    pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(
-        186,
-        9,
-        _safe_pdf_text(
-            f"VERDICT: {report.verdict.upper()}   |   Confidence: {report.confidence_pct:.1f}% ({report.confidence_label})"
-        ),
-        border=1,
-        new_x=XPos.LMARGIN,
-        new_y=YPos.NEXT,
-        fill=True,
-    )
-
-    pdf.set_text_color(31, 41, 55)
-    pdf.set_font("Helvetica", "", 9.5)
-    pdf.ln(1.5)
-    pdf.multi_cell(186, 4.5, _safe_pdf_text(report.verdict_rationale))
-    pdf.ln(2)
-
-    # Telemetry & Mechanical Metadata
-    val = report.validation
-    mech = report.mechanical
+def _section_heading(pdf: FPDF, title: str) -> None:
+    pdf.ln(2.5)
+    pdf.set_fill_color(242, 242, 240)  # Day bg #F2F2F0
+    pdf.set_draw_color(218, 218, 214)  # Day border #DADAD6
+    pdf.set_text_color(23, 24, 26)     # Day text #17181A
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "1. Telemetry, Data Quality & Mechanical Context", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.set_font("Helvetica", "", 9)
-    rpm_txt = f"{mech.rpm:.0f} RPM (1X = {mech.rotor_freq_hz:.1f} Hz)" if mech.rpm else "Not specified"
-    bpf_txt = f"{mech.bpf_hz:.1f} Hz ({mech.blade_count} blades)" if mech.bpf_hz else "Not specified"
-    meta_lines = [
-        f"Sampling Rate: {val.fs_hz:.1f} Hz (Nyquist {report.processed.nyquist_hz:.1f} Hz)  |  Duration: {val.duration_s:.2f} s  |  Samples: {val.n_samples}",
-        f"Data Quality: {val.data_quality.upper()} ({val.data_quality_score:.0%})  |  Gaps: {val.num_gaps} (max {val.max_gap_s:.4f} s)  |  Jitter CV: {val.jitter_cv:.2%}",
-        f"Motor Speed: {rpm_txt}  |  Blade-Pass Freq (BPF): {bpf_txt}",
-        f"Scores -> Combined: {report.combined_score:.2f}  |  Engineering Rules: {report.rules_score:.2f}  |  AI Isolation Forest: {report.ai_score:.2f} ({report.ai.n_anomalous_windows}/{report.ai.n_windows} windows flagged)",
-    ]
-    for line in meta_lines:
-        pdf.cell(0, 4.8, _safe_pdf_text(line), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    all_warnings = list(val.warnings) + list(mech.warnings)
-    if all_warnings:
-        pdf.ln(1)
-        pdf.set_text_color(180, 83, 9)
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(0, 4.8, "Telemetry / Resolution Warnings:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.set_font("Helvetica", "", 8.5)
-        for w in all_warnings[:6]:
-            pdf.multi_cell(186, 4.2, _safe_pdf_text(f"- {w}"))
-        pdf.set_text_color(31, 41, 55)
-
-    pdf.ln(2)
-
-    # Likely Causes & Recommended Checks
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "2. Likely Causes & Feature Attribution", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.set_font("Helvetica", "", 9)
-    for cause in report.likely_causes[:4]:
-        pdf.set_font("Helvetica", "B", 9.5)
-        pdf.cell(0, 5, _safe_pdf_text(f"* {cause.cause} ({cause.likelihood_pct:.1f}% relative weight)"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.set_font("Helvetica", "", 8.5)
-        pdf.multi_cell(186, 4.2, _safe_pdf_text(f"  {cause.summary}"))
-        for ev in cause.evidence[:3]:
-            pdf.multi_cell(186, 4.0, _safe_pdf_text(f"    - {ev}"))
-
-    if report.rule_flags:
-        pdf.ln(1.5)
-        pdf.set_font("Helvetica", "B", 9.5)
-        pdf.cell(0, 5, "Triggered Engineering Rules:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.set_font("Helvetica", "", 8.3)
-        for rf in report.rule_flags[:8]:
-            pdf.multi_cell(186, 4.0, _safe_pdf_text(f"- [{rf.severity.upper()}] {rf.title}: {rf.explanation}"))
-
-    if report.ai.top_flagged_features:
-        pdf.ln(1.5)
-        pdf.set_font("Helvetica", "B", 9.5)
-        pdf.cell(0, 5, "Top AI Isolation Forest Feature Drivers:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.set_font("Helvetica", "", 8.3)
-        for fa in report.ai.top_flagged_features[:6]:
-            pdf.cell(
-                0,
-                4.2,
-                _safe_pdf_text(
-                    f"- {fa.label}: obs={fa.observed_mean:.2f} vs healthy={fa.healthy_mean:.2f} (z={fa.z_score:+.1f}, IF contrib={fa.contribution_pct:.1f}%)"
-                ),
-                new_x=XPos.LMARGIN,
-                new_y=YPos.NEXT,
-            )
-
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "3. Per-Axis Summary Metrics", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Compact table
-    col_widths = [18, 22, 24, 24, 24, 24, 24, 26]
-    headers = ["Axis", "Raw Mean", "RMS", "Peak", "Crest", "Kurtosis", "Flatness", "Dom Hz"]
-    pdf.set_font("Helvetica", "B", 8.2)
-    pdf.set_fill_color(229, 231, 235)
-    for w_col, h_txt in zip(col_widths, headers):
-        pdf.cell(w_col, 5.5, h_txt, border=1, fill=True, align="C")
-    pdf.ln()
-
-    pdf.set_font("Helvetica", "", 8.2)
-    for col in AXIS_COLUMNS:
-        ax = report.processed.axes[col]
-        vals = [
-            f"{ax.axis}",
-            f"{ax.raw_mean:.2f}",
-            f"{ax.rms:.2f}",
-            f"{ax.peak:.2f}",
-            f"{ax.crest_factor:.2f}",
-            f"{ax.kurtosis:.2f}",
-            f"{ax.spectral_flatness:.2f}",
-            f"{ax.dominant_freq_hz:.1f}",
-        ]
-        for w_col, v_txt in zip(col_widths, vals):
-            pdf.cell(w_col, 5.0, v_txt, border=1, align="C")
-        pdf.ln()
-
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "4. Recommended Inspection & Maintenance Checks", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.set_font("Helvetica", "", 8.8)
-    for chk in report.recommended_checks:
-        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"[ ] {chk}"))
-
-    # Page 2: Diagnostic Plots
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "5. Diagnostic Visualizations", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(186, 7, _safe_pdf_text(title), border="B", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_text_color(23, 24, 26)
     pdf.ln(1)
 
+
+def _embed_png_bytes(pdf: FPDF, png_bytes: bytes, caption: str | None = None, width_mm: float = 178) -> None:
+    if caption:
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(0, 5, _safe_pdf_text(caption), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp = Path(tmp_dir)
-        for key, img_bytes in charts.items():
-            img_path = tmp / f"{key}.png"
-            img_path.write_bytes(img_bytes)
-            pdf.image(str(img_path), x=12, w=186)
-            pdf.ln(2)
-
-    pdf.set_y(-22)
-    pdf.set_font("Helvetica", "I", 7.8)
-    pdf.set_text_color(107, 114, 128)
-    pdf.multi_cell(186, 3.8, _safe_pdf_text(DISCLAIMER_TEXT), align="C")
-
-    raw_out = pdf.output()
-    return bytes(raw_out)
+        img_path = Path(tmp_dir) / "chart.png"
+        img_path.write_bytes(png_bytes)
+        pdf.image(str(img_path), x=14, w=width_mm)
+    pdf.ln(2.5)
 
 
-def generate_live_pdf_report(
-    live_summary: dict,
-    samples: list[dict] | None = None,
+def _build_unified_pdf(
+    *,
+    report_title: str,
+    dataset_label: str,
+    drone_name: str,
+    live_summary: dict[str, Any] | None = None,
+    samples: list[dict[str, Any]] | None = None,
+    drone_3d_png: str | None = None,
+    csv_report: DiagnosticReportData | None = None,
 ) -> bytes:
-    """Generate a PDF diagnostic report for a Live Test or Simulator session."""
-    company_name = str(live_summary.get("company_name") or "").strip()
-    drone_name = str(live_summary.get("drone_name") or "MyQuad-01")
-    drone_type = str(live_summary.get("drone_type") or "quadcopter")
-    firmware = str(live_summary.get("firmware") or "simulator")
-    board = str(live_summary.get("board") or "other")
-    connection = str(live_summary.get("connection") or "simulator")
+    """
+    Build the standardized 7-section PDF report in exact order:
+      1. Drone Details
+      2. Still Calibration & Live Data
+      3. 3D Aircraft View Image
+      4. Guided Tilt Results
+      5. Angle Hold Test
+      6. Every Chart as an Image
+      7. Final Verdict & Recommended Checks
+    Any step or modality not executed is explicitly marked "Not tested".
+    """
+    summary = dict(live_summary or {})
+    is_sample = bool(summary.get("sample_mode"))
+    company_name = str(summary.get("company_name") or "").strip() or "Not specified"
+    d_name = str(summary.get("drone_name") or drone_name or "Drone").strip()
+    drone_type = str(summary.get("drone_type") or "quadcopter")
+    other_rotor_count = summary.get("other_rotor_count")
+    drone_type_display = (
+        f"other ({other_rotor_count} rotors)"
+        if drone_type == "other" and other_rotor_count
+        else drone_type
+    )
+    firmware = str(summary.get("firmware") or ("sample_simulator" if is_sample else "Not specified"))
+    board = str(summary.get("board") or "Not specified")
+    connection = str(summary.get("connection") or "Not specified")
+    baudrate = str(summary.get("baudrate") or "auto")
+    safety_status = str(summary.get("safety_status") or "Not tested")
+    arm_state = str(summary.get("arm_state") or "Not tested")
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=14)
     pdf.add_page()
 
-    pdf.set_fill_color(17, 24, 39)
-    pdf.rect(0, 0, 210, 28, style="F")
-    pdf.set_text_color(255, 255, 255)
+    # Header Banner (Titanium #17181A with #E8590C accent line)
+    pdf.set_fill_color(23, 24, 26)
+    pdf.rect(0, 0, 210, 29, style="F")
+    pdf.set_fill_color(232, 89, 12)
+    pdf.rect(0, 29, 210, 1.5, style="F")
+    pdf.set_text_color(242, 242, 240)
     pdf.set_font("Helvetica", "B", 15)
     pdf.set_xy(12, 7)
-    pdf.cell(0, 7, "Drone GyroCheck AI - Live IMU Test Report", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.set_font("Helvetica", "", 9.0)
+    banner_title = f"{report_title} [SAMPLE]" if is_sample else report_title
+    pdf.cell(0, 7, _safe_pdf_text(banner_title), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font("Helvetica", "", 9.2)
     pdf.set_x(12)
+    pdf.set_text_color(166, 169, 176)
     ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    prefix = f"{company_name} | " if company_name else ""
-    pdf.cell(0, 5, _safe_pdf_text(f"{prefix}Drone: {drone_name} ({drone_type})  |  {firmware} / {board} / {connection}  |  Date: {ts_str}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(0, 5, _safe_pdf_text(f"Drone: {d_name}  |  Dataset: {dataset_label}  |  Date: {ts_str}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    pdf.set_xy(12, 32)
-    pdf.set_fill_color(254, 243, 199)
-    pdf.set_draw_color(217, 119, 6)
-    pdf.set_text_color(120, 53, 15)
+    pdf.set_xy(12, 34)
+    if is_sample:
+        pdf.set_fill_color(242, 242, 240)
+        pdf.set_draw_color(232, 89, 12)
+        pdf.set_text_color(23, 24, 26)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.multi_cell(
+            186,
+            4.8,
+            "SAMPLE REPORT: Simulated full flight check executed with NO physical drone hardware attached.",
+            border=1,
+            fill=True,
+        )
+        pdf.ln(2)
+
+    # Disclaimer Box (explicit Check motors are disarmed + non-airworthiness statement)
+    pdf.set_fill_color(242, 242, 240)
+    pdf.set_draw_color(218, 218, 214)
+    pdf.set_text_color(23, 24, 26)
     pdf.set_font("Helvetica", "B", 8.5)
-    pdf.multi_cell(186, 4.5, _safe_pdf_text(DISCLAIMER_TEXT), border=1, fill=True)
-    pdf.ln(3)
+    pdf.multi_cell(186, 4.4, _safe_pdf_text(DISCLAIMER_TEXT), border=1, fill=True)
+    pdf.set_text_color(23, 24, 26)
 
-    pdf.set_text_color(31, 41, 55)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "1. Session Summary & Calibration", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    # 1. DRONE DETAILS
+    _section_heading(pdf, "1. Drone Details (Profile & Hardware Setup)")
     pdf.set_font("Helvetica", "", 9)
-    pdf.cell(0, 5, _safe_pdf_text(f"Safety Mode: {live_summary.get('safety_mode', 'READ-ONLY')}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    cal_g = live_summary.get("calibration_gyro")
-    cal_a = live_summary.get("calibration_accel")
-    if cal_g:
-        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"- Gyro Calibration [{cal_g['status'].upper()}]: {cal_g['message']}"))
-    if cal_a:
-        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"- Accel Calibration [{cal_a['status'].upper()}]: {cal_a['message']}"))
-    if not cal_g and not cal_a:
-        pdf.cell(0, 5, "Calibration not recorded in this session.", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    detail_rows = [
+        f"Company: {company_name}  |  Drone Name: {d_name}  |  Airframe Type: {drone_type_display}",
+        f"Firmware: {firmware}  |  Board: {board}  |  Connection: {connection}  |  Baud Rate: {baudrate}",
+        f"Controller Arm State: {arm_state}  |  Safety Confirmation Status: {safety_status}  |  Mode: {summary.get('safety_mode', 'READ-ONLY')}",
+    ]
+    for line in detail_rows:
+        pdf.cell(0, 4.8, _safe_pdf_text(line), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "2. Guided Tilt Check (Separate Gyro & Accelerometer Results)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    # 2. STILL CALIBRATION & LIVE DATA
+    _section_heading(pdf, "2. Still Calibration & Live Data")
+    pdf.set_font("Helvetica", "", 9)
+    cal_g = summary.get("calibration_gyro")
+    cal_a = summary.get("calibration_accel")
+    if cal_g:
+        pdf.multi_cell(186, 4.4, _safe_pdf_text(f"- Gyro Still Calibration [{cal_g.get('status', 'unknown').upper()}]: {cal_g.get('message', '')}"))
+    else:
+        pdf.cell(0, 4.8, "- Gyro Still Calibration: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    if cal_a:
+        pdf.multi_cell(186, 4.4, _safe_pdf_text(f"- Accel Level Calibration [{cal_a.get('status', 'unknown').upper()}]: {cal_a.get('message', '')}"))
+    else:
+        pdf.cell(0, 4.8, "- Accel Level Calibration: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    if samples and len(samples) >= 2:
+        t0 = float(samples[0].get("time_s", 0.0))
+        t1 = float(samples[-1].get("time_s", 0.0))
+        last_s = samples[-1]
+        gx_rms = float(np.sqrt(np.mean([float(s.get("gx", 0.0)) ** 2 for s in samples])))
+        gy_rms = float(np.sqrt(np.mean([float(s.get("gy", 0.0)) ** 2 for s in samples])))
+        gz_rms = float(np.sqrt(np.mean([float(s.get("gz", 0.0)) ** 2 for s in samples])))
+        pdf.multi_cell(
+            186,
+            4.4,
+            _safe_pdf_text(
+                f"- Live Telemetry Stream: {len(samples)} samples ({max(0.0, t1 - t0):.2f} s) | "
+                f"Latest R/P/Y: ({float(last_s.get('roll_deg', 0.0)):.1f}, {float(last_s.get('pitch_deg', 0.0)):.1f}, {float(last_s.get('yaw_deg', 0.0)):.1f}) deg | "
+                f"Gyro RMS (gx,gy,gz): ({gx_rms:.2f}, {gy_rms:.2f}, {gz_rms:.2f}) deg/s"
+            ),
+        )
+    else:
+        pdf.cell(0, 4.8, "- Live Telemetry Data: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    # 3. 3D AIRCRAFT VIEW IMAGE
+    _section_heading(pdf, "3. 3D Aircraft View")
+    view_3d_bytes = _decode_data_url_png(drone_3d_png)
+    if view_3d_bytes:
+        _embed_png_bytes(pdf, view_3d_bytes, caption=f"Captured 3D Orientation Snapshot ({drone_type_display})", width_mm=138)
+    else:
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(0, 5, "3D Aircraft View Image: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    # 4. GUIDED TILT RESULTS
+    _section_heading(pdf, "4. Guided Tilt Results")
     pdf.set_font("Helvetica", "", 8.8)
-    tilts = live_summary.get("guided_tilt_results") or {}
-    if tilts:
-        for direction, res in tilts.items():
+    tilts = summary.get("guided_tilt_results") or {}
+    if not tilts:
+        pdf.cell(0, 5, "Guided Tilt Checks: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    for d_key, d_label in GUIDED_DIRECTIONS_ORDER:
+        res = tilts.get(d_key)
+        if res:
             g_res = res.get("gyro", {})
             a_res = res.get("accelerometer", {})
             pdf.multi_cell(
                 186,
                 4.2,
                 _safe_pdf_text(
-                    f"* {direction.upper()}: Gyro [{g_res.get('status', 'grey').upper()}] {g_res.get('message', '')} | "
+                    f"* {d_label}: Gyro [{g_res.get('status', 'grey').upper()}] {g_res.get('message', '')} | "
                     f"Accel [{a_res.get('status', 'grey').upper()}] {a_res.get('message', '')}"
                 ),
             )
-    else:
-        pdf.cell(0, 5, "No guided tilt steps completed.", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        elif tilts:
+            pdf.cell(0, 4.5, _safe_pdf_text(f"* {d_label}: Not tested"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "3. Angle Hold Verification Tests", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    # 5. ANGLE TEST
+    _section_heading(pdf, "5. Angle Hold Verification Test")
     pdf.set_font("Helvetica", "", 8.8)
-    angles = live_summary.get("angle_test_results") or []
+    angles = summary.get("angle_test_results") or []
     if angles:
         for item in angles:
             g_o = item.get("gyro_outcome", {})
@@ -436,69 +464,194 @@ def generate_live_pdf_report(
                 186,
                 4.2,
                 _safe_pdf_text(
-                    f"* {item.get('axis', '').upper()} target {item.get('target_deg')} +/- {item.get('tolerance_deg')} deg: "
+                    f"* {str(item.get('axis', '')).upper()} target {item.get('target_deg')} +/- {item.get('tolerance_deg')} deg: "
                     f"Gyro [{g_o.get('status', 'grey').upper()}] ({item.get('gyro_measured_deg')} deg) | "
                     f"Accel [{a_o.get('status', 'grey').upper()}] ({item.get('accel_measured_deg')} deg)"
                 ),
             )
     else:
-        pdf.cell(0, 5, "No angle hold tests recorded.", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.cell(0, 5, "Angle Hold Verification Test: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    # Render live telemetry plot if sample buffer is provided
-    if samples and len(samples) >= 5:
-        t_arr = [float(s["time_s"]) for s in samples]
-        r_arr = [float(s["roll_deg"]) for s in samples]
-        p_arr = [float(s["pitch_deg"]) for s in samples]
-        y_arr = [float(s["yaw_deg"]) for s in samples]
-        gx_arr = [float(s["gx"]) for s in samples]
-        gy_arr = [float(s["gy"]) for s in samples]
-        gz_arr = [float(s["gz"]) for s in samples]
+    # 6. EVERY CHART AS AN IMAGE
+    pdf.add_page()
+    _section_heading(pdf, "6. Diagnostic Charts")
+    pdf.set_font("Helvetica", "", 9)
+    has_any_chart = False
 
-        with _MATPLOTLIB_LOCK:
-            fig = Figure(figsize=(8.0, 4.0), dpi=150)
-            ax_a, ax_g = fig.subplots(2, 1, sharex=True)
-            ax_a.plot(t_arr, r_arr, label="Roll", linewidth=1.0)
-            ax_a.plot(t_arr, p_arr, label="Pitch", linewidth=1.0)
-            ax_a.plot(t_arr, y_arr, label="Yaw", linewidth=1.0)
-            ax_a.set_ylabel("Attitude (deg)")
-            ax_a.set_title("Live Test Attitude & Angular Rate Trace")
-            ax_a.legend(loc="upper right", fontsize=7, ncol=3)
-            ax_a.grid(alpha=0.3)
+    live_png = _render_live_trace_chart(samples or [])
+    if live_png:
+        has_any_chart = True
+        _embed_png_bytes(pdf, live_png, caption="Chart A: Live Attitude & Gyro Rate Trace", width_mm=182)
+    else:
+        pdf.cell(0, 5, "- Live Attitude & Gyro Rate Chart: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-            ax_g.plot(t_arr, gx_arr, label="gx", linewidth=0.9)
-            ax_g.plot(t_arr, gy_arr, label="gy", linewidth=0.9)
-            ax_g.plot(t_arr, gz_arr, label="gz", linewidth=0.9)
-            ax_g.set_ylabel("Gyro (deg/s)")
-            ax_g.set_xlabel("Time (s)")
-            ax_g.legend(loc="upper right", fontsize=7, ncol=3)
-            ax_g.grid(alpha=0.3)
-            fig.tight_layout()
-            live_png = _figure_to_png_bytes(fig)
+    if csv_report is not None:
+        has_any_chart = True
+        csv_charts = render_summary_charts(csv_report)
+        chart_titles = [
+            ("time", "Chart 1: Conditioned Time Series"),
+            ("psd", "Chart 2: Welch Power Spectral Density (PSD)"),
+            ("fft", "Chart 3: FFT Amplitude Spectrum"),
+            ("spec", "Chart 4: STFT Spectrogram"),
+            ("ai", "Chart 5: AI Isolation Forest Window Scores"),
+        ]
+        for key, title in chart_titles:
+            if key in csv_charts:
+                _embed_png_bytes(pdf, csv_charts[key], caption=title, width_mm=180)
+    else:
+        pdf.cell(0, 5, "- CSV Spectral & Vibration Charts (Time Series, PSD, FFT, Spectrogram, AI Timeline): Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            img_path = Path(tmp_dir) / "live_trace.png"
-            img_path.write_bytes(live_png)
-            pdf.ln(3)
-            pdf.image(str(img_path), x=12, w=186)
+    if not has_any_chart:
+        pdf.cell(0, 5, "No telemetry or CSV chart data was captured during this session.", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 6, "4. Recommended Next Steps", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    # 7. FINAL VERDICT & CHECKS
+    _section_heading(pdf, "7. Final Verdict & Recommended Checks")
+
+    if csv_report is not None:
+        verdict_colors = {
+            "Normal": ((220, 252, 231), (22, 101, 52)),
+            "Abnormal": ((254, 226, 226), (153, 27, 27)),
+            "Requires inspection": ((242, 242, 240), (23, 24, 26)),
+        }
+        bg_rgb, fg_rgb = verdict_colors.get(csv_report.verdict, ((242, 242, 240), (23, 24, 26)))
+        pdf.set_fill_color(*bg_rgb)
+        pdf.set_draw_color(218, 218, 214)
+        pdf.set_text_color(*fg_rgb)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(
+            186,
+            8.5,
+            _safe_pdf_text(f"CSV VIBRATION VERDICT: {csv_report.verdict.upper()} ({csv_report.confidence_pct:.1f}% {csv_report.confidence_label})"),
+            border=1,
+            fill=True,
+            new_x=XPos.LMARGIN,
+            new_y=YPos.NEXT,
+        )
+        pdf.set_text_color(31, 41, 55)
+        pdf.set_font("Helvetica", "", 9)
+        pdf.ln(1)
+        pdf.multi_cell(186, 4.4, _safe_pdf_text(csv_report.verdict_rationale))
+
+        val = csv_report.validation
+        mech = csv_report.mechanical
+        rpm_txt = f"{mech.rpm:.0f} RPM (1X = {mech.rotor_freq_hz:.1f} Hz)" if mech.rpm else "Not specified"
+        bpf_txt = f"{mech.bpf_hz:.1f} Hz ({mech.blade_count} blades)" if mech.bpf_hz else "Not specified"
+        pdf.multi_cell(
+            186,
+            4.4,
+            _safe_pdf_text(
+                f"Sampling: {val.fs_hz:.1f} Hz (Nyquist {csv_report.processed.nyquist_hz:.1f} Hz) | Quality: {val.data_quality.upper()} ({val.data_quality_score:.0%}) | "
+                f"Speed: {rpm_txt} | BPF: {bpf_txt} | Scores: {csv_report.combined_score:.2f} (Rules {csv_report.rules_score:.2f}, AI {csv_report.ai_score:.2f})"
+            ),
+        )
+
+        if csv_report.likely_causes:
+            pdf.set_font("Helvetica", "B", 9.5)
+            pdf.cell(0, 5, "Likely Causes:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.set_font("Helvetica", "", 8.6)
+            for cause in csv_report.likely_causes[:4]:
+                pdf.multi_cell(186, 4.2, _safe_pdf_text(f"* {cause.cause} ({cause.likelihood_pct:.1f}%): {cause.summary}"))
+
+        # Per-axis metrics table
+        pdf.ln(1.5)
+        col_widths = [18, 22, 24, 24, 24, 24, 24, 26]
+        headers = ["Axis", "Raw Mean", "RMS", "Peak", "Crest", "Kurtosis", "Flatness", "Dom Hz"]
+        pdf.set_font("Helvetica", "B", 8.2)
+        pdf.set_fill_color(242, 242, 240)
+        pdf.set_draw_color(218, 218, 214)
+        for w_col, h_txt in zip(col_widths, headers):
+            pdf.cell(w_col, 5.5, h_txt, border=1, fill=True, align="C")
+        pdf.ln()
+        pdf.set_font("Helvetica", "", 8.2)
+        for col in AXIS_COLUMNS:
+            ax = csv_report.processed.axes[col]
+            vals = [f"{ax.axis}", f"{ax.raw_mean:.2f}", f"{ax.rms:.2f}", f"{ax.peak:.2f}", f"{ax.crest_factor:.2f}", f"{ax.kurtosis:.2f}", f"{ax.spectral_flatness:.2f}", f"{ax.dominant_freq_hz:.1f}"]
+            for w_col, v_txt in zip(col_widths, vals):
+                pdf.cell(w_col, 5.0, v_txt, border=1, align="C")
+            pdf.ln()
+
+    # Live verdict & recommended checks
+    live_statuses: list[str] = []
+    if cal_g:
+        live_statuses.append(cal_g.get("status", "grey"))
+    if cal_a:
+        live_statuses.append(cal_a.get("status", "grey"))
+    for res in tilts.values():
+        live_statuses.append(res.get("gyro", {}).get("status", "grey"))
+        live_statuses.append(res.get("accelerometer", {}).get("status", "grey"))
+    for ang in angles:
+        live_statuses.append(ang.get("gyro_outcome", {}).get("status", "grey"))
+        live_statuses.append(ang.get("accel_outcome", {}).get("status", "grey"))
+
+    pdf.ln(1.5)
+    pdf.set_font("Helvetica", "B", 9.5)
+    if not live_statuses and csv_report is None:
+        pdf.cell(0, 5.5, "Overall Test Verdict: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    elif live_statuses:
+        if "red" in live_statuses:
+            lv = "FAULT DETECTED (RED)"
+        elif all(s == "green" for s in live_statuses):
+            lv = "LIVE CHECKS PASSED (GREEN)"
+        else:
+            lv = "PARTIAL / REQUIRES RETRY"
+        pdf.cell(0, 5.5, _safe_pdf_text(f"Live IMU Check Summary: {lv}" + (" [SAMPLE]" if is_sample else "")), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(0, 5.5, "Recommended Checks & Next Steps:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_font("Helvetica", "", 8.8)
-    next_steps = []
-    if any(
-        res.get("gyro", {}).get("status") == "red" or res.get("accelerometer", {}).get("status") == "red"
-        for res in tilts.values()
-    ):
-        next_steps.append("Verify flight-controller board alignment (roll/pitch/yaw orientation) and sensor power rails; re-run affected guided tilt step.")
-    if not next_steps:
-        next_steps.append("IMU directionality and angle tracking checks look healthy. Run a hovered flight CSV vibration check if motor noise diagnostics are needed.")
-    for step in next_steps:
-        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"[ ] {step}"))
+    checks: list[str] = []
+    checks.append("Check motors are disarmed and verify propellers/battery safety before touching airframe.")
+    if csv_report is not None:
+        checks.extend(csv_report.recommended_checks)
+    if "red" in live_statuses:
+        checks.append("Inspect flight-controller board alignment, IMU orientation axes, and sensor power rails, then re-run failed Live checks.")
+    if not checks:
+        checks.append("Complete still calibration, all 6 guided tilts, angle hold test, and a hover CSV log before flight.")
+    for chk in checks:
+        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"[ ] {chk}"))
 
-    pdf.set_y(-22)
+    pdf.ln(3)
     pdf.set_font("Helvetica", "I", 7.8)
     pdf.set_text_color(107, 114, 128)
     pdf.multi_cell(186, 3.8, _safe_pdf_text(DISCLAIMER_TEXT), align="C")
 
     return bytes(pdf.output())
+
+
+def generate_pdf_report(
+    report: DiagnosticReportData,
+    dataset_label: str = "Uploaded IMU Telemetry",
+    drone_name: str = "Drone",
+    live_summary: dict[str, Any] | None = None,
+    samples: list[dict[str, Any]] | None = None,
+    drone_3d_png: str | None = None,
+) -> bytes:
+    """Build unified 7-section PDF report containing CSV diagnostics plus any live/3D/profile context."""
+    return _build_unified_pdf(
+        report_title="Drone GyroCheck AI - Diagnostic & Profile Report",
+        dataset_label=dataset_label,
+        drone_name=drone_name,
+        live_summary=live_summary,
+        samples=samples,
+        drone_3d_png=drone_3d_png,
+        csv_report=report,
+    )
+
+
+def generate_live_pdf_report(
+    live_summary: dict,
+    samples: list[dict] | None = None,
+    drone_3d_png: str | None = None,
+) -> bytes:
+    """Build unified 7-section PDF report for a Profile / Live Test / Simulator / Sample session."""
+    d_name = str((live_summary or {}).get("drone_name") or "Drone")
+    label = "Sample Flight Check" if (live_summary or {}).get("sample_mode") else "Live IMU / Profile Report"
+    return _build_unified_pdf(
+        report_title="Drone GyroCheck AI - Live IMU & Profile Report",
+        dataset_label=label,
+        drone_name=d_name,
+        live_summary=live_summary,
+        samples=samples,
+        drone_3d_png=drone_3d_png,
+        csv_report=None,
+    )

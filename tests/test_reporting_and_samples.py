@@ -113,3 +113,49 @@ def test_pdf_report_thread_safety_across_all_scenarios() -> None:
     for pdf_bytes in results:
         assert pdf_bytes.startswith(b"%PDF-")
         assert len(pdf_bytes) > 15000
+
+
+def test_unified_pdf_section_order_not_tested_and_sample_3d_png() -> None:
+    import base64
+    import zlib
+    from gyrocheck.reporting import render_summary_charts
+
+    cfg = load_config()
+    sample = generate_sample_data("healthy", fs_hz=1000.0, duration_s=3.0)
+    _, rep = analyze_imu_dataframe(sample.df, rpm=6000.0, blade_count=3, config=cfg)
+    assert rep is not None
+    charts = render_summary_charts(rep)
+    assert set(charts.keys()) == {"time", "psd", "fft", "spec", "ai"}
+
+    fake_png_b64 = "data:image/png;base64," + base64.b64encode(charts["time"]).decode("ascii")
+    live_pdf = generate_live_pdf_report(
+        {
+            "company_name": "DesertWing",
+            "drone_name": "Sample-Quad",
+            "drone_type": "quadcopter",
+            "firmware": "simulator",
+            "board": "stm32_f4",
+            "connection": "simulator",
+            "sample_mode": True,
+            "safety_status": "green",
+            "arm_state": "disarmed",
+        },
+        samples=[{"time_s": i * 0.02, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0, "gx": 0.1, "gy": -0.1, "gz": 0.0} for i in range(15)],
+        drone_3d_png=fake_png_b64,
+    )
+    assert live_pdf.startswith(b"%PDF-")
+    streams = re.findall(rb"stream[\r\n]+(.*?)[\r\n]+endstream", live_pdf, flags=re.DOTALL)
+    extracted = b"".join(zlib.decompress(st) if st.startswith(b"x") else st for st in streams).decode("latin-1", errors="ignore")
+    pos = [extracted.find(sec) for sec in [
+        "1. Drone Details",
+        "2. Still Calibration & Live Data",
+        "3. 3D Aircraft View",
+        "4. Guided Tilt Results",
+        "5. Angle Hold Verification Test",
+        "6. Diagnostic Charts",
+        "7. Final Verdict & Recommended Checks",
+    ]]
+    assert all(p >= 0 for p in pos)
+    assert pos == sorted(pos)
+    assert "Not tested" in extracted
+    assert "SAMPLE REPORT" in extracted

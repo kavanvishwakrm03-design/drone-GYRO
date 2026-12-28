@@ -1,34 +1,40 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="day">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Drone GyroCheck AI - Intelligent IMU Diagnostics</title>
+  <link rel="icon" type="image/svg+xml" href="/static/gyrocheck-logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600;700&family=Manrope:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <button type="button" class="brand brand-home-btn" id="brandHomeLink" title="Go to Home">
-      <div class="brand-badge">GC</div>
+    <div class="brand">
+      <img src="/static/gyrocheck-logo.svg" alt="GyroCheck AI Logo" class="brand-logo" />
       <div class="brand-text">
         <h1>Drone GyroCheck AI</h1>
         <p class="subtitle">Intelligent IMU Diagnostics &amp; Vibration Monitoring</p>
       </div>
-    </button>
+    </div>
 
     <nav class="topbar-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="btnThemeToggle" title="Toggle Day / Night theme">
+        <span id="themeToggleIcon">◐</span>
+        <span id="themeToggleLabel">Night</span>
+      </button>
+
       <button type="button" class="safety-status-btn safety-red" id="btnSafetyStatus" title="Click to view or confirm safety checks">
         <span class="safety-dot"></span>
         <span id="safetyStatusText">Safety: Red — Not Connected</span>
       </button>
 
       <div class="nav-pill-group">
-        <button type="button" class="btn btn-ghost btn-sm" id="btnNavHome" data-nav-home>Home</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btnNewTest">New Test</button>
-        <button type="button" class="btn btn-dark btn-sm" id="btnOpenSetup">Drone Setup</button>
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="btnNavHome" data-nav-home>← Home</button>
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="btnTopNewTest" data-new-test>New Test</button>
+        <button type="button" class="btn btn-forest btn-sm" id="btnOpenSetup">Drone Setup</button>
       </div>
     </nav>
   </header>
@@ -47,45 +53,56 @@
     <span id="mismatchText">Firmware mismatch detected. Testing blocked.</span>
   </div>
 
+  <!-- Sample Session Banner -->
+  <div id="sampleModeBanner" class="alert-banner alert-sample hidden">
+    <span id="sampleBannerText">SAMPLE SESSION — Simulated full flight check (no real hardware attached).</span>
+  </div>
+
   <main class="container">
     <!-- HOME VIEW -->
     <section id="viewHome" class="view active">
       <div class="home-hero fade-up">
         <span class="eyebrow">READ-ONLY FLIGHT CONTROLLER &amp; IMU SUITE</span>
         <h2>Verify every sensor axis before every flight.</h2>
-        <p>Connect directly via USB for live 3D orientation and directional checks, run the built-in 3D simulator, or analyze CSV vibration logs with spectral &amp; AI diagnostics.</p>
+        <p>Connect directly via USB for live 3D orientation and directional checks, run the built-in 3D simulator, or analyse CSV vibration logs with spectral &amp; AI diagnostics.</p>
+        <div class="hero-cta-wrap">
+          <button type="button" class="btn btn-accent btn-hero-launch" id="btnHomeNewTest">New Test</button>
+        </div>
       </div>
 
-      <div class="home-grid fade-up">
-        <button type="button" class="home-card" id="cardLiveTest" data-nav="live">
-          <div class="card-top">
-            <span class="card-tag tag-blue">Hardware</span>
-            <span class="card-icon">🛸</span>
-          </div>
-          <h3>Live Test</h3>
-          <p>Read-only USB diagnostics for ArduPilot, PX4, Betaflight, INAV, and Custom Serial controllers. Interactive 3D aircraft, calibration, guided tilt, and angle hold tests.</p>
-          <span class="card-cta cta-blue">Open Live Test <span class="cta-arrow">→</span></span>
-        </button>
+      <!-- 3D Spread Stage (opens outward cleanly when clicking New Test) -->
+      <div class="home-cards-stage" id="homeCardsStage" data-spread="false" aria-hidden="true">
+        <div class="home-grid" id="homeGrid">
+          <button type="button" class="home-card home-card-left" id="cardLiveTest" data-nav="live">
+            <div class="card-top">
+              <span class="card-tag tag-forest">Hardware</span>
+              <span class="card-icon">🛸</span>
+            </div>
+            <h3>Live Test</h3>
+            <p>Read-only USB diagnostics for ArduPilot, PX4, Betaflight, INAV, and Custom Serial controllers. Interactive 3D aircraft, calibration, guided tilt, and angle hold tests.</p>
+            <span class="card-cta cta-forest">Open Live Test <span class="cta-arrow">→</span></span>
+          </button>
 
-        <button type="button" class="home-card" id="cardUploadCsv" data-nav="csv">
-          <div class="card-top">
-            <span class="card-tag tag-amber">Spectral + AI</span>
-            <span class="card-icon">📊</span>
-          </div>
-          <h3>Upload CSV</h3>
-          <p>Analyze <code>time_s, gx, gy, gz, ax, ay, az</code> vibration logs with conditioning, FFT/PSD/spectrogram, rotor 1X &amp; blade-pass markers, Isolation Forest, and PDF reports.</p>
-          <span class="card-cta cta-amber">Open CSV Analysis <span class="cta-arrow">→</span></span>
-        </button>
+          <button type="button" class="home-card home-card-center" id="cardUploadCsv" data-nav="csv">
+            <div class="card-top">
+              <span class="card-tag tag-terracotta">Spectral + AI</span>
+              <span class="card-icon">📊</span>
+            </div>
+            <h3>Upload CSV</h3>
+            <p>Analyse <code>time_s, gx, gy, gz, ax, ay, az</code> vibration logs with conditioning, FFT/PSD/spectrogram, rotor 1X &amp; blade-pass markers, Isolation Forest, and PDF reports.</p>
+            <span class="card-cta cta-terracotta">Open CSV Analysis <span class="cta-arrow">→</span></span>
+          </button>
 
-        <button type="button" class="home-card" id="cardSimulator" data-nav="simulator">
-          <div class="card-top">
-            <span class="card-tag tag-ink">Virtual</span>
-            <span class="card-icon">🧪</span>
-          </div>
-          <h3>Simulator</h3>
-          <p>Practice every calibration, tilt, angle-hold, and safety workflow with any of the 12 airframes—no physical drone required. Inject axis faults or arming checks anytime.</p>
-          <span class="card-cta cta-ink">Launch Simulator <span class="cta-arrow">→</span></span>
-        </button>
+          <button type="button" class="home-card home-card-right" id="cardSimulator" data-nav="simulator">
+            <div class="card-top">
+              <span class="card-tag tag-forest">Virtual</span>
+              <span class="card-icon">🧪</span>
+            </div>
+            <h3>Simulator</h3>
+            <p>Practice every calibration, tilt, angle-hold, and safety workflow with any of the 12 airframes—no physical drone required. Inject axis faults or try a full SAMPLE flight check.</p>
+            <span class="card-cta cta-forest">Launch Simulator <span class="cta-arrow">→</span></span>
+          </button>
+        </div>
       </div>
 
       <!-- SAVED DRONE PROFILES PANEL -->
@@ -93,15 +110,15 @@
         <div class="panel-title-row">
           <div>
             <h3>Company &amp; Saved Drone Profiles</h3>
-            <p class="muted" id="homeSetupSummary">Loading active drone profile...</p>
+            <p class="muted" id="homeSetupSummary">No drone profile saved yet — click + Add Drone to create one in this browser.</p>
           </div>
           <div class="btn-row">
             <button type="button" class="btn btn-primary btn-sm" id="btnAddProfile">+ Add Drone</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnEditActiveProfile">Edit</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnDeleteActiveProfile">Delete</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btnExportProfiles">Export</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btnImportProfiles">Import</button>
-            <input type="file" id="profilesImportInput" accept=".json,application/json" class="hidden" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnEditActiveProfile" disabled>Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnDeleteActiveProfile" disabled>Delete</button>
+            <button type="button" class="btn btn-accent btn-sm" id="btnExportProfilePdf" disabled>Export PDF</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnExportProfiles" disabled>Export JSON</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnImportProfiles" disabled title="Profile import is coming soon">Import (Coming soon)</button>
           </div>
         </div>
         <div id="profilesList" class="profiles-grid"></div>
@@ -117,14 +134,20 @@
           <p class="muted">Automated motorized gimbal &amp; spin-rig control is <strong>Not yet supported</strong> in this release. Drone GyroCheck AI remains strictly read-only with motor interlocks locked.</p>
         </div>
 
-        <!-- DIAGNOSTICS HISTORY -->
+        <!-- DIAGNOSTICS HISTORY & BROWSER DATA -->
         <div class="panel">
           <div class="panel-title-row">
-            <h3>Recent Diagnostics History</h3>
-            <button type="button" class="btn btn-ghost btn-sm" id="btnClearHistory">Clear History</button>
+            <div>
+              <h3>Recent Diagnostics History</h3>
+              <p class="muted small-hint">Stored only in this browser. Nothing is saved on the server.</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnClearHistory">Clear History</button>
+              <button type="button" class="btn btn-danger-outline btn-sm" id="btnClearAllData">Clear all my data</button>
+            </div>
           </div>
           <div id="historyList" class="history-list">
-            <p class="muted">No diagnostics recorded yet. Run a CSV analysis, Live Test, or Simulator session to save results.</p>
+            <p class="muted">No diagnostics recorded yet in this browser. Run a CSV analysis, Live Test, or Simulator session to save results locally.</p>
           </div>
         </div>
       </div>
@@ -134,7 +157,10 @@
     <section id="viewLive" class="view">
       <div class="section-header fade-up">
         <div>
-          <h2 id="liveViewTitle">Live IMU Test</h2>
+          <div class="title-with-badge">
+            <h2 id="liveViewTitle">Live IMU Test</h2>
+            <span id="liveSampleBadge" class="badge badge-sample hidden">SAMPLE</span>
+          </div>
           <p id="liveConnectionStatus" class="muted">Disconnected</p>
         </div>
         <div class="btn-row">
@@ -146,6 +172,7 @@
               <option value="local_ws">Local Serial / ESP32 Wi-Fi</option>
             </select>
           </div>
+          <button type="button" class="btn btn-secondary" id="btnTrySampleDrone" title="Run automated full flight check with no hardware">Try sample drone</button>
           <button type="button" class="btn btn-primary" id="btnLiveConnect">Connect</button>
           <button type="button" class="btn btn-secondary hidden" id="btnLiveDisconnect">Disconnect</button>
           <button type="button" class="btn btn-accent" id="btnDownloadLivePdf">Download PDF Report</button>
@@ -405,11 +432,11 @@
         </div>
       </div>
 
-      <div class="panel csv-controls-panel fade-up">
+      <div class="panel csv-controls-panel csv-panel-wide fade-up">
         <div class="csv-input-grid">
-          <div>
-            <label for="csvFileInput">Upload Telemetry CSV</label>
-            <input type="file" id="csvFileInput" accept=".csv" />
+          <div class="csv-field-wide">
+            <label for="csvFileInput">Upload Telemetry CSV (.csv only)</label>
+            <input type="file" id="csvFileInput" accept=".csv,text/csv" />
           </div>
           <div>
             <label for="csvSampleSelect">Or Select Labelled Sample</label>
@@ -438,8 +465,8 @@
             <input type="number" id="csvBlades" value="3" min="0" max="12" step="1" placeholder="0 = unknown" />
           </div>
           <div class="csv-run-col">
-            <button type="button" class="btn btn-primary" id="btnAnalyzeCsv">Analyze CSV</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnAnalyzeSample">Run Sample</button>
+            <button type="button" class="btn btn-primary" id="btnAnalyzeCsv">Analyse CSV</button>
+            <button type="button" class="btn btn-secondary" id="btnAnalyzeSample">Run sample</button>
           </div>
         </div>
       </div>
@@ -552,8 +579,8 @@
     <div class="modal-card">
       <div class="panel-title-row">
         <div>
-          <h2 id="setupModalTitle">Drone Profile &amp; Setup</h2>
-          <p class="muted">Only working firmware, board, and airframe combinations are shown.</p>
+          <h2 id="setupModalTitle">Drone Setup</h2>
+          <p class="muted">Only working firmware, board, and airframe combinations are shown. Saved only in your browser.</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="btnCloseSetup">✕</button>
       </div>
@@ -565,7 +592,7 @@
         </div>
         <div>
           <label for="setupDroneName">Drone Name</label>
-          <input type="text" id="setupDroneName" value="MyQuad-01" />
+          <input type="text" id="setupDroneName" placeholder="e.g., SurveyHex-02" />
         </div>
         <div>
           <label for="setupFirmware">Firmware</label>
@@ -580,6 +607,10 @@
         <div>
           <label for="setupDroneType">Drone Type</label>
           <select id="setupDroneType"></select>
+        </div>
+        <div id="setupOtherRotorCountWrap" class="hidden">
+          <label for="setupOtherRotorCount">Rotor Count (Other)</label>
+          <input type="number" id="setupOtherRotorCount" min="1" max="16" value="4" />
         </div>
         <div>
           <label for="setupBoard">Board</label>
@@ -651,7 +682,7 @@
       </div>
 
       <div class="modal-footer">
-        <span class="muted">Profiles are saved for quick switching.</span>
+        <span class="muted">Stored privately in your browser only.</span>
         <div class="btn-row">
           <button type="button" class="btn btn-ghost btn-sm" id="btnCancelSetup">Cancel</button>
           <button type="button" class="btn btn-primary" id="btnSaveSetup">Save Profile</button>

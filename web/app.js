@@ -36,25 +36,42 @@
     other: "Other",
   };
 
+  const EPHEMERAL_FALLBACK_CONFIG = {
+    profile_id: "ephemeral",
+    company_name: "",
+    drone_name: "Sample-Quad",
+    drone_type: "quadcopter",
+    other_rotor_count: 4,
+    firmware: "ardupilot",
+    board: "stm32_f4",
+    connection: "usb",
+    port: "",
+    baudrate: "auto",
+    wifi_host: "192.168.4.1",
+    wifi_port: 8765,
+  };
+
   const HISTORY_KEY = "gyrocheck_history_v1";
   const PROFILES_KEY = "gyrocheck_profiles_v1";
   const ACTIVE_PROFILE_KEY = "gyrocheck_active_profile_id_v1";
   const SETUP_KEY = "gyrocheck_setup";
   const THRESHOLDS_KEY = "gyrocheck_thresholds_yaml";
+  const THEME_KEY = "gyrocheck_theme";
 
   let setupMeta = null;
   let profiles = [];
-  let activeProfileId = "default";
-  let editingProfileId = null; // null => creating new or editing active
+  let activeProfileId = null;
+  let editingProfileId = null;
 
   let activeMode = "home"; // home | live | simulator | csv
   let activeEngine = "browser_sim"; // browser_sim | webserial | local_ws
   let isConnected = false;
+  let isSampleRun = false;
+  let sampleRunCancelled = false;
   let showLocalHostControls = false;
   let wifiAllowedHere = false;
   let wifiBlockedReason = "";
 
-  // Safety Status Button state
   let currentArmState = "unknown"; // unknown | disarmed | armed
   let safetyConfirmedByUser = false;
 
@@ -96,7 +113,35 @@
     return "prof_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6);
   }
 
-  function normalizeLegacySetup(raw = {}) {
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  async function safeParseJson(res) {
+    const txt = await res.text();
+    try { return JSON.parse(txt); } catch (_) { return { detail: txt || `HTTP ${res.status}` }; }
+  }
+
+  // ---------------- DAY / NIGHT THEME ----------------
+  function applyTheme(theme) {
+    const clean = theme === "night" ? "night" : "day";
+    document.documentElement.dataset.theme = clean;
+    localStorage.setItem(THEME_KEY, clean);
+    const lbl = $("themeToggleLabel");
+    if (lbl) lbl.textContent = clean === "night" ? "Day" : "Night";
+    const icon = $("themeToggleIcon");
+    if (icon) icon.textContent = clean === "night" ? "☀" : "◐";
+    drone3d.draw();
+    window.GyroCharts.drawLiveSparkline($("liveSparkCanvas"), liveHistory.slice(-180));
+    redrawCsvCharts();
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem(THEME_KEY);
+    applyTheme(saved === "night" ? "night" : "day");
+  }
+
+  function normalizeProfile(raw = {}) {
     let fw = raw.firmware || "ardupilot";
     if (fw === "custom_esp32") fw = "custom_serial";
     if (fw === "simulator") fw = "ardupilot";
@@ -117,11 +162,15 @@
       baud = "auto";
     }
 
+    const rawRotors = Number(raw.other_rotor_count);
+    const otherRotorCount = Number.isFinite(rawRotors) ? Math.max(1, Math.min(16, Math.round(rawRotors))) : 4;
+
     return {
-      profile_id: raw.profile_id || raw.id || "default",
-      company_name: String(raw.company_name || ""),
-      drone_name: String(raw.drone_name || "MyQuad-01"),
+      profile_id: raw.profile_id || raw.id || genId(),
+      company_name: String(raw.company_name || "").trim(),
+      drone_name: String(raw.drone_name || "").trim(),
       drone_type: raw.drone_type || "quadcopter",
+      other_rotor_count: otherRotorCount,
       firmware: fw,
       board,
       connection: conn,
@@ -133,14 +182,24 @@
   }
 
   function getActiveProfile() {
-    return profiles.find(p => p.profile_id === activeProfileId) || profiles[0] || normalizeLegacySetup({});
+    if (!profiles.length) return null;
+    return profiles.find(p => p.profile_id === activeProfileId) || profiles[0];
+  }
+
+  function getEffectiveConfig() {
+    return getActiveProfile() || { ...EPHEMERAL_FALLBACK_CONFIG };
   }
 
   function persistProfiles() {
     localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
-    localStorage.setItem(ACTIVE_PROFILE_KEY, activeProfileId);
-    const active = getActiveProfile();
-    localStorage.setItem(SETUP_KEY, JSON.stringify(active));
+    if (activeProfileId) {
+      localStorage.setItem(ACTIVE_PROFILE_KEY, activeProfileId);
+      const act = getActiveProfile();
+      if (act) localStorage.setItem(SETUP_KEY, JSON.stringify(act));
+    } else {
+      localStorage.removeItem(ACTIVE_PROFILE_KEY);
+      localStorage.removeItem(SETUP_KEY);
+    }
   }
 
   // ---------------- SAFETY STATUS BUTTON (RED / BLUE / GREEN) ----------------
@@ -180,9 +239,9 @@
         setBadge(modalBadge, "green", "GREEN · USER ONLY");
         stateDesc.textContent = "Arm state cannot be read from this link — confirmed by user only (propellers off & flight battery disconnected).";
       } else {
-        txt.textContent = "Safety: Green — Safe (Disarmed & Confirmed)";
+        txt.textContent = isSampleRun ? "Safety: Green — Confirmed (SAMPLE)" : "Safety: Green — Safe (Disarmed & Confirmed)";
         setBadge(modalBadge, "green", "GREEN · SAFE");
-        stateDesc.textContent = "Flight controller reports DISARMED, and you confirmed propellers off & flight battery disconnected.";
+        stateDesc.textContent = "Controller reports DISARMED, and you confirmed propellers off & flight battery disconnected.";
       }
       btnConfirm.disabled = !(chkProps.checked && chkBatt.checked);
     } else {
@@ -198,24 +257,31 @@
 
     const armLbl = currentArmState === "armed" ? "ARMED" : (currentArmState === "disarmed" ? "Disarmed" : "Unknown");
     $("valArmState").textContent = armLbl;
-    $("valArmState").style.color = currentArmState === "armed" ? "#dc2626" : (currentArmState === "disarmed" ? "#059669" : "#4a4a4a");
+    $("valArmState").style.color = currentArmState === "armed" ? "#dc2626" : (currentArmState === "disarmed" ? "#059669" : "var(--ink-muted)");
 
     if (liveSessionSummary) {
       liveSessionSummary.arm_state = currentArmState;
-      liveSessionSummary.safety_status = color;
+      liveSessionSummary.safety_status = getSafetyColor() === "green" && currentArmState === "unknown"
+        ? "green (confirmed by user only)"
+        : getSafetyColor();
+      liveSessionSummary.sample_mode = isSampleRun;
     }
   }
 
   function createEmptyLiveSummary(setup) {
+    const cfg = setup || getEffectiveConfig();
     return {
-      company_name: setup?.company_name || "",
-      drone_name: setup?.drone_name || "MyQuad-01",
-      drone_type: setup?.drone_type || "quadcopter",
-      firmware: activeMode === "simulator" ? "simulator" : (setup?.firmware || "ardupilot"),
-      board: setup?.board || "stm32_f4",
-      connection: activeMode === "simulator" ? "simulator" : (setup?.connection || "usb"),
+      company_name: cfg.company_name || "",
+      drone_name: isSampleRun ? `SAMPLE - ${cfg.drone_name || "Sample-Quad"}` : (cfg.drone_name || "Drone"),
+      drone_type: cfg.drone_type || "quadcopter",
+      other_rotor_count: cfg.other_rotor_count || 4,
+      firmware: activeMode === "simulator" ? "simulator" : (cfg.firmware || "ardupilot"),
+      board: cfg.board || "stm32_f4",
+      connection: activeMode === "simulator" ? "simulator" : (cfg.connection || "usb"),
+      baudrate: String(cfg.baudrate || "auto"),
       arm_state: currentArmState,
       safety_status: getSafetyColor(),
+      sample_mode: isSampleRun,
       safety_mode: "READ-ONLY (Arming & Motor Control Disabled)",
       calibration_gyro: null,
       calibration_accel: null,
@@ -224,7 +290,7 @@
     };
   }
 
-  // ---------------- BROWSER HISTORY ----------------
+  // ---------------- BROWSER HISTORY & CLEAR ALL DATA ----------------
   function loadBrowserHistory() {
     try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); }
     catch (_) { return []; }
@@ -241,14 +307,14 @@
     const container = $("historyList");
     const items = loadBrowserHistory();
     if (!items.length) {
-      container.innerHTML = `<p class="muted">No diagnostics recorded yet. Run a CSV analysis, Live Test, or Simulator session to save results.</p>`;
+      container.innerHTML = `<p class="muted">No diagnostics recorded yet in this browser. Run a CSV analysis, Live Test, or Simulator session to save results locally.</p>`;
       return;
     }
     container.innerHTML = items.map((it, idx) => `
       <div class="history-row">
         <div class="history-meta">
-          <strong>${it.drone_name}</strong> · <code>${it.kind.toUpperCase()}</code> · ${it.summary}
-          <div class="muted">${it.timestamp} · ${it.detail}</div>
+          <strong>${escapeHtml(it.drone_name)}</strong> · <code>${escapeHtml(it.kind.toUpperCase())}</code> · ${escapeHtml(it.summary)}
+          <div class="muted">${escapeHtml(it.timestamp)} · ${escapeHtml(it.detail)}</div>
         </div>
         <div class="btn-row">
           ${it.kind === "live" && it.live_summary ? `<button type="button" class="btn btn-secondary btn-sm" data-history-pdf="${idx}">PDF</button>` : ""}
@@ -259,22 +325,33 @@
     container.querySelectorAll("[data-history-pdf]").forEach((btn) => {
       btn.onclick = async () => {
         const entry = items[Number(btn.dataset.historyPdf)];
-        if (entry) await downloadLivePdfPayload(entry.live_summary, entry.samples || []);
+        if (entry) await downloadLivePdfPayload(entry.live_summary, entry.samples || [], null);
       };
     });
   }
 
-  // ---------------- VIEW NAVIGATION & NEW TEST ----------------
+  // ---------------- NAVIGATION & 3D CARD SPREAD ----------------
   function closeAllModals() {
     $("setupModal").classList.add("hidden");
     $("safetyModal").classList.add("hidden");
+  }
+
+  function setHomeSpread(spread) {
+    const stage = $("homeCardsStage");
+    stage.dataset.spread = spread ? "true" : "false";
+    stage.setAttribute("aria-hidden", spread ? "false" : "true");
   }
 
   function showView(name) {
     closeAllModals();
     activeMode = name;
     document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
-    if (name === "home") {
+
+    const onHome = name === "home";
+    $("btnNavHome").classList.toggle("hidden", onHome);
+    $("btnTopNewTest").classList.toggle("hidden", onHome);
+
+    if (onHome) {
       $("viewHome").classList.add("active");
       renderProfilesList();
       renderBrowserHistory();
@@ -286,14 +363,20 @@
       $("liveViewTitle").textContent = isSim ? "3D Simulator — Virtual IMU Test" : "Live Hardware IMU Test";
       $("simControlsPanel").classList.toggle("hidden", !isSim);
       $("liveTransportWrap").classList.toggle("hidden", isSim || !showLocalHostControls);
-      drone3d.setDroneType(getActiveProfile().drone_type);
+      const effCfg = getEffectiveConfig();
+      drone3d.setDroneType(effCfg.drone_type, effCfg.other_rotor_count);
       updateWebSerialNotice();
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   function resetAllTestResultsKeepProfile() {
-    const active = getActiveProfile();
+    sampleRunCancelled = true;
+    isSampleRun = false;
+    $("sampleModeBanner").classList.add("hidden");
+    $("liveSampleBadge").classList.add("hidden");
+
+    const active = getEffectiveConfig();
     liveHistory = [];
     guidedCaptureActive = false;
     guidedCaptureSamples = [];
@@ -301,13 +384,11 @@
     browserAngleTracker = null;
     liveSessionSummary = createEmptyLiveSummary(active);
 
-    // Reset safety confirmation (drop back to blue if connected+disarmed, or red if disconnected/armed)
     safetyConfirmedByUser = false;
     $("chkPropsOff").checked = false;
     $("chkBatteryOut").checked = false;
     syncSafetyStatusUI();
 
-    // Reset Live UI panels
     $("disconnectBanner").classList.add("hidden");
     $("mismatchBanner").classList.add("hidden");
     setBadge($("calGyroBadge"), "grey", "Pending");
@@ -341,7 +422,6 @@
     }
     window.GyroCharts.drawLiveSparkline($("liveSparkCanvas"), []);
 
-    // Clear CSV results while preserving drone profile & RPM defaults
     lastCsvReport = null;
     lastCsvRequestState = null;
     $("csvResultsArea").classList.add("hidden");
@@ -359,20 +439,20 @@
     }
     const usePicker = !showLocalHostControls || $("liveTransportSelect").value === "webserial";
     if (usePicker && !window.GyroWebSerial.WebSerialIMUClient.isSupported()) {
-      notice.textContent = "Direct USB port selection requires Chrome or Edge on desktop. You can also use Simulator or Upload CSV anytime.";
+      notice.textContent = "Direct USB port selection requires Chrome or Edge on desktop. You can use Simulator, Try sample drone, or Upload CSV anytime.";
       notice.classList.remove("hidden");
     } else {
       notice.classList.add("hidden");
     }
   }
 
-  // ---------------- PROFILES & VALID SETUP COMBINATIONS ----------------
+  // ---------------- PROFILES (BROWSER-ONLY, ZERO DEFAULT SEED) ----------------
   async function loadSetup() {
     try {
       const res = await fetch("/api/setup");
       setupMeta = await res.json();
     } catch (_) {
-      setupMeta = { setup: normalizeLegacySetup({}), valid_matrix: {}, labels: {}, ports: [], is_vercel: false, esp32_wifi_allowed: true };
+      setupMeta = { setup: null, valid_matrix: {}, labels: {}, ports: [], is_vercel: false, esp32_wifi_allowed: true };
     }
 
     showLocalHostControls = isLocalHost() && !Boolean(setupMeta.is_vercel);
@@ -384,28 +464,28 @@
     if (optLocal) optLocal.disabled = !showLocalHostControls;
     if (!showLocalHostControls) trSel.value = "webserial";
 
-    // Load or migrate profiles list
+    // Strictly load ONLY what is already saved in this browser; never auto-create a default profile
     let savedList = [];
-    try { savedList = JSON.parse(localStorage.getItem(PROFILES_KEY) || "[]"); } catch (_) {}
-    if (!Array.isArray(savedList) || !savedList.length) {
-      let seed = setupMeta.setup || {};
-      try {
-        const legacy = JSON.parse(localStorage.getItem(SETUP_KEY) || "null");
-        if (legacy) seed = { ...seed, ...legacy };
-      } catch (_) {}
-      profiles = [normalizeLegacySetup(seed)];
-      activeProfileId = profiles[0].profile_id;
+    try {
+      const raw = JSON.parse(localStorage.getItem(PROFILES_KEY) || "null");
+      if (Array.isArray(raw)) savedList = raw;
+    } catch (_) {}
+
+    profiles = savedList
+      .map(normalizeProfile)
+      .filter(p => p.drone_name.length > 0);
+
+    const savedId = localStorage.getItem(ACTIVE_PROFILE_KEY);
+    if (profiles.length) {
+      activeProfileId = profiles.some(p => p.profile_id === savedId) ? savedId : profiles[0].profile_id;
     } else {
-      profiles = savedList.map(normalizeLegacySetup);
-      activeProfileId = localStorage.getItem(ACTIVE_PROFILE_KEY) || profiles[0].profile_id;
-      if (!profiles.some(p => p.profile_id === activeProfileId)) activeProfileId = profiles[0].profile_id;
+      activeProfileId = null;
     }
     persistProfiles();
 
     const active = getActiveProfile();
-    populatePortList(setupMeta.ports || [], active.port);
-    applyProfileToApp(active, false);
-    renderProfilesList();
+    populatePortList(setupMeta.ports || [], active ? active.port : "");
+    applyProfileToApp(active);
     syncSafetyStatusUI();
   }
 
@@ -415,15 +495,28 @@
     const fwLabels = setupMeta?.labels?.firmware || {};
     const bLabels = setupMeta?.labels?.board || BOARD_FALLBACK;
 
+    const hasProfiles = profiles.length > 0;
+    $("btnEditActiveProfile").disabled = !hasProfiles;
+    $("btnDeleteActiveProfile").disabled = !hasProfiles;
+    $("btnExportProfilePdf").disabled = !hasProfiles;
+    $("btnExportProfiles").disabled = !hasProfiles;
+
+    if (!hasProfiles) {
+      container.innerHTML = `<div class="profiles-empty">No drone profiles added yet. Click <strong>+ Add Drone</strong> or <strong>Drone Setup</strong> to save one in this browser.</div>`;
+      return;
+    }
+
     container.innerHTML = profiles.map(p => {
       const isAct = p.profile_id === activeProfileId;
-      const comp = p.company_name ? p.company_name : "Personal Fleet";
+      const comp = p.company_name ? p.company_name : "No Company";
       const baudTxt = String(p.baudrate).toLowerCase() === "auto" ? "Auto Baud" : `${p.baudrate} baud`;
+      const baseDt = dtLabels[p.drone_type] || p.drone_type;
+      const dtTxt = p.drone_type === "other" ? `${baseDt} (${p.other_rotor_count || 4} rotors)` : baseDt;
       return `
         <button type="button" class="profile-card ${isAct ? "active" : ""}" data-select-profile="${p.profile_id}">
           <span class="profile-company">${escapeHtml(comp)}</span>
           <span class="profile-name">${escapeHtml(p.drone_name)}</span>
-          <span class="profile-meta">${escapeHtml(dtLabels[p.drone_type] || p.drone_type)} · ${escapeHtml(fwLabels[p.firmware] || p.firmware)}</span>
+          <span class="profile-meta">${escapeHtml(dtTxt)} · ${escapeHtml(fwLabels[p.firmware] || p.firmware)}</span>
           <span class="profile-meta">${escapeHtml(bLabels[p.board] || p.board)} · ${baudTxt}</span>
         </button>
       `;
@@ -432,7 +525,7 @@
     container.querySelectorAll("[data-select-profile]").forEach(btn => {
       btn.onclick = () => {
         const found = profiles.find(p => p.profile_id === btn.dataset.selectProfile);
-        if (found) applyProfileToApp(found, true);
+        if (found) applyProfileToApp(found);
       };
     });
   }
@@ -445,21 +538,20 @@
       .replace(/"/g, "&quot;");
   }
 
-  async function applyProfileToApp(profile, syncServer = true) {
+  function applyProfileToApp(profile) {
+    if (!profile) {
+      activeProfileId = null;
+      persistProfiles();
+      drone3d.setDroneType("quadcopter", 4);
+      updateSetupSummary(null);
+      renderProfilesList();
+      return;
+    }
     activeProfileId = profile.profile_id;
     persistProfiles();
-    drone3d.setDroneType(profile.drone_type);
+    drone3d.setDroneType(profile.drone_type, profile.other_rotor_count);
     updateSetupSummary(profile);
     renderProfilesList();
-    if (syncServer) {
-      try {
-        await fetch("/api/setup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(profile),
-        });
-      } catch (_) {}
-    }
   }
 
   function populatePortList(ports, selectedPort) {
@@ -487,8 +579,14 @@
       opt.textContent = labelMap[k] || k;
       selectEl.appendChild(opt);
     }
-    if (keys.includes(preferredValue)) selectEl.value = preferredValue;
+    if (preferredValue && keys.includes(preferredValue)) selectEl.value = preferredValue;
+    else if (keys.includes("quadcopter")) selectEl.value = "quadcopter";
     else if (keys.length) selectEl.value = keys[0];
+  }
+
+  function syncOtherRotorCountVisibility() {
+    const isOther = $("setupDroneType").value === "other";
+    $("setupOtherRotorCountWrap").classList.toggle("hidden", !isOther);
   }
 
   function applyValidSetupConstraints() {
@@ -499,15 +597,13 @@
     const bLabels = setupMeta?.labels?.board || BOARD_FALLBACK;
     const cLabels = setupMeta?.labels?.connection || { usb: "USB Serial", wifi: "Wi-Fi (Local Network)" };
 
-    // 1. Show ONLY boards that work with this firmware (skip legacy alias "stm32" in UI list)
     const allowedBoards = (rules.boards || []).filter(b => b !== "stm32");
     rebuildSelectOptions($("setupBoard"), allowedBoards, bLabels, $("setupBoard").value);
 
-    // 2. Show ONLY drone types that work with this firmware
     const allowedTypes = rules.drone_types || Object.keys(DRONE_TYPE_FALLBACK);
     rebuildSelectOptions($("setupDroneType"), allowedTypes, dtLabels, $("setupDroneType").value);
+    syncOtherRotorCountVisibility();
 
-    // 3. Show ONLY connections that actually work for this firmware + selected board + environment
     const selectedBoard = $("setupBoard").value;
     const wifiCapableBoard = !rules.wifi_boards || rules.wifi_boards.includes(selectedBoard);
     const allowedConns = (rules.connections || ["usb"]).filter(c => {
@@ -522,13 +618,11 @@
     $("setupUsbBlock").classList.toggle("hidden", isWifi);
     $("setupWifiBlock").classList.toggle("hidden", !isWifi);
 
-    // Show manual/detected port & refresh button ONLY on localhost
     $("setupServerPortWrap").classList.toggle("hidden", !showLocalHostControls || isWifi);
     $("setupManualPortWrap").classList.toggle("hidden", !showLocalHostControls || isWifi);
     $("btnRefreshPorts").classList.toggle("hidden", !showLocalHostControls || isWifi);
     $("setupOnlinePortNote").classList.toggle("hidden", showLocalHostControls || isWifi);
 
-    // Show friendly non-technical Wi-Fi note only when Wi-Fi MCU selected online
     const wifiWarn = $("wifiDisabledOnlineBanner");
     if (fw === "custom_serial" && wifiCapableBoard && !wifiAllowedHere) {
       wifiWarn.textContent = wifiBlockedReason;
@@ -553,32 +647,40 @@
   }
 
   function openSetupModalForProfile(profile, isNew = false) {
-    editingProfileId = isNew ? null : profile.profile_id;
+    editingProfileId = isNew ? null : profile?.profile_id || null;
     $("setupModalTitle").textContent = isNew ? "Add New Drone Profile" : "Edit Drone Profile & Setup";
-    const norm = normalizeLegacySetup(profile);
+    const norm = normalizeProfile(profile || {});
 
     $("setupCompanyName").value = norm.company_name;
     $("setupDroneName").value = norm.drone_name;
     $("setupFirmware").value = norm.firmware;
+    $("setupOtherRotorCount").value = String(norm.other_rotor_count || 4);
     applyValidSetupConstraints();
 
     if (Array.from($("setupDroneType").options).some(o => o.value === norm.drone_type)) {
       $("setupDroneType").value = norm.drone_type;
     }
+    syncOtherRotorCountVisibility();
     if (Array.from($("setupBoard").options).some(o => o.value === norm.board)) {
       $("setupBoard").value = norm.board;
     }
     applyValidSetupConstraints();
 
+    if (Array.from($("setupDroneType").options).some(o => o.value === norm.drone_type)) {
+      $("setupDroneType").value = norm.drone_type;
+    }
+    syncOtherRotorCountVisibility();
     if (Array.from($("setupConnection").options).some(o => o.value === norm.connection)) {
       $("setupConnection").value = norm.connection;
     }
     applyValidSetupConstraints();
+    drone3d.setDroneType($("setupDroneType").value || "quadcopter", $("setupOtherRotorCount").value);
 
     $("setupBaudrate").value = String(norm.baudrate || "auto");
     $("setupWifiHost").value = norm.wifi_host || "192.168.4.1";
     $("setupWifiPort").value = norm.wifi_port || 8765;
     populatePortList(setupMeta?.ports || [], norm.port || "");
+    $("setupValidationMsg").classList.add("hidden");
     $("setupModal").classList.remove("hidden");
   }
 
@@ -586,11 +688,14 @@
     const manualPort = showLocalHostControls ? $("setupPortManual").value.trim() : "";
     const selPort = showLocalHostControls ? $("setupPortSelect").value.trim() : "";
     const rawBaud = $("setupBaudrate").value;
+    const rawOther = Number($("setupOtherRotorCount").value);
+    const otherRotorCount = Number.isFinite(rawOther) ? Math.max(1, Math.min(16, Math.round(rawOther))) : 4;
     return {
       profile_id: editingProfileId || genId(),
       company_name: $("setupCompanyName").value.trim(),
-      drone_name: $("setupDroneName").value.trim() || "MyQuad-01",
+      drone_name: $("setupDroneName").value.trim(),
       drone_type: $("setupDroneType").value || "quadcopter",
+      other_rotor_count: otherRotorCount,
       firmware: $("setupFirmware").value,
       board: $("setupBoard").value,
       connection: $("setupConnection").value,
@@ -598,12 +703,17 @@
       baudrate: rawBaud === "auto" ? "auto" : (Number(rawBaud) || "auto"),
       wifi_host: $("setupWifiHost").value.trim() || "192.168.4.1",
       wifi_port: Number($("setupWifiPort").value) || 8765,
-      simulated_firmware_override: $("simFwOverride").value || null,
+      simulated_firmware_override: $("simFwOverride")?.value || null,
     };
   }
 
   function updateSetupSummary(setup) {
-    const dtLbl = setupMeta?.labels?.drone_type?.[setup.drone_type] || DRONE_TYPE_FALLBACK[setup.drone_type] || setup.drone_type;
+    if (!setup) {
+      $("homeSetupSummary").textContent = "No drone profile saved yet — click + Add Drone to create one in this browser.";
+      return;
+    }
+    const baseDtLbl = setupMeta?.labels?.drone_type?.[setup.drone_type] || DRONE_TYPE_FALLBACK[setup.drone_type] || setup.drone_type;
+    const dtLbl = setup.drone_type === "other" ? `${baseDtLbl} (${setup.other_rotor_count || 4} rotors)` : baseDtLbl;
     const fwLbl = setupMeta?.labels?.firmware?.[setup.firmware] || setup.firmware;
     const bLbl = setupMeta?.labels?.board?.[setup.board] || BOARD_FALLBACK[setup.board] || setup.board;
     const baudLbl = String(setup.baudrate).toLowerCase() === "auto" ? "Auto Baud" : `${setup.baudrate} baud`;
@@ -616,24 +726,36 @@
 
   async function saveSetupFromModal() {
     const setup = gatherSetupFromModal();
-    const res = await fetch("/api/setup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(setup),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      $("setupValidationMsg").textContent = data.detail || "Invalid setup combination.";
+    if (!setup.drone_name) {
+      $("setupValidationMsg").textContent = "Please enter a Drone Name before saving.";
       $("setupValidationMsg").classList.remove("hidden");
       return false;
     }
 
-    const saved = normalizeLegacySetup({ ...data.setup, profile_id: setup.profile_id });
+    let validated = setup;
+    try {
+      const res = await fetch("/api/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(setup),
+      });
+      const data = await safeParseJson(res);
+      if (!res.ok) {
+        $("setupValidationMsg").textContent = data.detail || "Invalid setup combination.";
+        $("setupValidationMsg").classList.remove("hidden");
+        return false;
+      }
+      if (data.setup) validated = data.setup;
+    } catch (_) {
+      // Allow offline client-side save when already passing UI compatibility matrix
+    }
+
+    const saved = normalizeProfile({ ...validated, profile_id: setup.profile_id });
     const idx = profiles.findIndex(p => p.profile_id === saved.profile_id);
     if (idx >= 0) profiles[idx] = saved;
     else profiles.unshift(saved);
 
-    await applyProfileToApp(saved, false);
+    applyProfileToApp(saved);
     $("setupModal").classList.add("hidden");
     return true;
   }
@@ -645,7 +767,7 @@
       disconnectNotified = false;
       $("disconnectBanner").classList.add("hidden");
     }
-    setBadge($("wsLiveIndicator"), "green", "Streaming");
+    setBadge($("wsLiveIndicator"), "green", isSampleRun ? "Sample Stream" : "Streaming");
 
     if (s.arm_state && s.arm_state !== currentArmState) {
       currentArmState = s.arm_state;
@@ -704,7 +826,7 @@
     watchdogTimer = setInterval(() => {
       if (!isConnected) return;
       const elapsedS = (performance.now() - lastSampleWallMs) / 1000.0;
-      if (elapsedS >= 1.5 && !disconnectNotified) {
+      if (elapsedS >= 1.8 && !disconnectNotified) {
         triggerDisconnectAlert(`DISCONNECT WARNING: No telemetry packets received for ${elapsedS.toFixed(1)}s!`);
       }
     }, 250);
@@ -719,13 +841,15 @@
     const proto = location.protocol === "https:" ? "wss" : "ws";
     liveWs = new WebSocket(`${proto}://${location.host}/ws/live`);
     liveWs.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "telemetry") {
-        handleIncomingSample(msg.sample);
-        if (msg.angle_test) updateAngleHoldUI(msg.angle_test);
-      } else if (msg.type === "disconnect_warning") {
-        triggerDisconnectAlert(msg.message);
-      }
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "telemetry") {
+          handleIncomingSample(msg.sample);
+          if (msg.angle_test) updateAngleHoldUI(msg.angle_test);
+        } else if (msg.type === "disconnect_warning") {
+          triggerDisconnectAlert(msg.message);
+        }
+      } catch (_) {}
     };
     liveWs.onclose = () => {
       if (isConnected && activeEngine === "local_ws") {
@@ -734,12 +858,25 @@
     };
   }
 
-  async function connectLive() {
+  async function silentTeardownActiveConnection() {
+    stopWatchdog();
+    if (browserSimTimer) { clearInterval(browserSimTimer); browserSimTimer = null; }
+    if (browserSim) { browserSim.disconnect(); browserSim = null; }
+    if (webSerialClient) { try { await webSerialClient.disconnect(); } catch (_) {} webSerialClient = null; }
+    if (liveWs) { try { liveWs.close(); } catch (_) {} liveWs = null; }
+    if (isConnected && activeEngine === "local_ws") {
+      try { await fetch("/api/live/disconnect", { method: "POST" }); } catch (_) {}
+    }
+    isConnected = false;
+  }
+
+  async function connectLive(forceSimulator = false) {
+    await silentTeardownActiveConnection();
     $("mismatchBanner").classList.add("hidden");
     $("disconnectBanner").classList.add("hidden");
-    const setup = getActiveProfile();
+    const setup = getEffectiveConfig();
     setup.simulated_firmware_override = $("simFwOverride").value || null;
-    drone3d.setDroneType(setup.drone_type);
+    drone3d.setDroneType(setup.drone_type, setup.other_rotor_count);
 
     liveHistory = [];
     guidedCaptureSamples = [];
@@ -748,7 +885,8 @@
     browserCalibration = { calibrated: false, gyro_bias_dps: [0, 0, 0], accel_offset_deg: [0, 0] };
     safetyConfirmedByUser = false;
 
-    if (activeMode === "simulator") {
+    const useSimEngine = forceSimulator || activeMode === "simulator";
+    if (useSimEngine) {
       activeEngine = "browser_sim";
       browserSim = new window.GyroLiveEngine.BrowserSimulator(setup.firmware, setup.simulated_firmware_override, 50.0);
       browserSim.setArmMode($("simArmSelect").value || "disarmed");
@@ -761,13 +899,15 @@
         $("mismatchBanner").classList.remove("hidden");
         $("liveConnectionStatus").textContent = `Blocked: ${probe.details}`;
         setBadge($("wsLiveIndicator"), "red", "Blocked");
-        return;
+        return false;
       }
       isConnected = true;
       currentArmState = browserSim.armMode;
       liveSessionSummary = createEmptyLiveSummary(setup);
       syncSafetyStatusUI();
-      $("liveConnectionStatus").textContent = probe.details;
+      $("liveConnectionStatus").textContent = isSampleRun
+        ? "SAMPLE — Simulated Full Flight Check (No Hardware Connected)"
+        : probe.details;
       $("btnLiveConnect").classList.add("hidden");
       $("btnLiveDisconnect").classList.remove("hidden");
       startWatchdog();
@@ -775,10 +915,9 @@
         const s = browserSim?.readSample();
         if (s) handleIncomingSample(s);
       }, 20);
-      return;
+      return true;
     }
 
-    // Live Hardware Mode: browser port picker online, or local serial/Wi-Fi on localhost
     const useBrowserPortPicker = !showLocalHostControls || $("liveTransportSelect").value === "webserial";
     if (useBrowserPortPicker && setup.connection !== "wifi") {
       activeEngine = "webserial";
@@ -797,7 +936,7 @@
         $("mismatchBanner").classList.remove("hidden");
         $("liveConnectionStatus").textContent = `Blocked: ${probe.details}`;
         setBadge($("wsLiveIndicator"), "red", "Blocked");
-        return;
+        return false;
       }
       isConnected = true;
       currentArmState = webSerialClient.armState || "unknown";
@@ -807,61 +946,70 @@
       $("btnLiveConnect").classList.add("hidden");
       $("btnLiveDisconnect").classList.remove("hidden");
       startWatchdog();
-      return;
+      return true;
     }
 
-    // Localhost Serial / ESP32 Wi-Fi backend fallback
     activeEngine = "local_ws";
-    const res = await fetch("/api/live/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: "live", setup }),
-    });
-    const data = await res.json();
-    if (!res.ok || data.blocked || !data.connected) {
+    try {
+      const res = await fetch("/api/live/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "live", setup }),
+      });
+      const data = await safeParseJson(res);
+      if (!res.ok || data.blocked || !data.connected) {
+        isConnected = false;
+        currentArmState = "unknown";
+        syncSafetyStatusUI();
+        const errMsg = data.detail || data.probe?.details || "Connection blocked.";
+        $("mismatchText").textContent = errMsg;
+        $("mismatchBanner").classList.remove("hidden");
+        $("liveConnectionStatus").textContent = `Blocked: ${errMsg}`;
+        setBadge($("wsLiveIndicator"), "red", "Blocked");
+        return false;
+      }
+      isConnected = true;
+      currentArmState = "unknown";
+      liveSessionSummary = createEmptyLiveSummary(setup);
+      syncSafetyStatusUI();
+      $("liveConnectionStatus").textContent = data.probe.details;
+      $("btnLiveConnect").classList.add("hidden");
+      $("btnLiveDisconnect").classList.remove("hidden");
+      startLocalBackendWebSocket();
+      return true;
+    } catch (err) {
       isConnected = false;
       currentArmState = "unknown";
       syncSafetyStatusUI();
-      const errMsg = data.detail || data.probe?.details || "Connection blocked.";
+      const errMsg = `Connection error: ${err?.message || err}`;
       $("mismatchText").textContent = errMsg;
       $("mismatchBanner").classList.remove("hidden");
-      $("liveConnectionStatus").textContent = `Blocked: ${errMsg}`;
-      setBadge($("wsLiveIndicator"), "red", "Blocked");
-      return;
+      $("liveConnectionStatus").textContent = errMsg;
+      setBadge($("wsLiveIndicator"), "red", "Error");
+      return false;
     }
-    isConnected = true;
-    currentArmState = "unknown";
-    liveSessionSummary = createEmptyLiveSummary(setup);
-    syncSafetyStatusUI();
-    $("liveConnectionStatus").textContent = data.probe.details;
-    $("btnLiveConnect").classList.add("hidden");
-    $("btnLiveDisconnect").classList.remove("hidden");
-    startLocalBackendWebSocket();
   }
 
   async function disconnectLive() {
-    stopWatchdog();
-    if (browserSimTimer) { clearInterval(browserSimTimer); browserSimTimer = null; }
-    if (browserSim) { browserSim.disconnect(); browserSim = null; }
-    if (webSerialClient) { await webSerialClient.disconnect(); webSerialClient = null; }
-    if (liveWs) { try { liveWs.close(); } catch (_) {} liveWs = null; }
-    if (activeEngine === "local_ws") {
-      try { await fetch("/api/live/disconnect", { method: "POST" }); } catch (_) {}
-    }
+    sampleRunCancelled = true;
+    const wasConnected = isConnected;
+    await silentTeardownActiveConnection();
 
-    if (isConnected && liveSessionSummary) {
+    if (wasConnected && liveSessionSummary) {
       saveBrowserHistoryItem({
         kind: "live",
         timestamp: new Date().toLocaleString(),
         drone_name: liveSessionSummary.drone_name,
-        summary: `${activeMode === "simulator" ? "Simulator" : "Live Test"} (${liveSessionSummary.firmware})`,
+        summary: `${liveSessionSummary.sample_mode ? "SAMPLE Flight Check" : (activeMode === "simulator" ? "Simulator" : "Live Test")} (${liveSessionSummary.firmware})`,
         detail: `Cal=${liveSessionSummary.calibration_gyro?.status || "none"} · Tilts=${Object.keys(liveSessionSummary.guided_tilt_results).length}`,
         live_summary: liveSessionSummary,
         samples: liveHistory.slice(-250),
       });
     }
 
-    isConnected = false;
+    isSampleRun = false;
+    $("sampleModeBanner").classList.add("hidden");
+    $("liveSampleBadge").classList.add("hidden");
     currentArmState = "unknown";
     safetyConfirmedByUser = false;
     $("chkPropsOff").checked = false;
@@ -874,8 +1022,112 @@
     setBadge($("wsLiveIndicator"), "grey", "Idle");
   }
 
+  // ---------------- TRY SAMPLE DRONE (FULL FLIGHT CHECK WITH NO HARDWARE) ----------------
+  async function runSampleDroneFlightCheck() {
+    if (activeMode !== "live" && activeMode !== "simulator") {
+      showView("simulator");
+    }
+    resetAllTestResultsKeepProfile();
+    sampleRunCancelled = false;
+    isSampleRun = true;
+    $("sampleModeBanner").classList.remove("hidden");
+    $("liveSampleBadge").classList.remove("hidden");
+    $("simControlsPanel").classList.remove("hidden");
+    $("simArmSelect").value = "disarmed";
+    $("simFaultSelect").value = "none";
+    $("simFwOverride").value = "";
+
+    const ok = await connectLive(true);
+    if (!ok || sampleRunCancelled) return;
+
+    // Step 1: Confirm Sample Safety (Disarmed + Simulated Props Off & Battery Out)
+    safetyConfirmedByUser = true;
+    $("chkPropsOff").checked = true;
+    $("chkBatteryOut").checked = true;
+    syncSafetyStatusUI();
+
+    // Step 2: Still & Level Calibration
+    await sleep(650);
+    if (sampleRunCancelled || !isConnected) return;
+    const cal = window.GyroLiveEngine.evaluateCalibration(liveHistory.slice(-30));
+    browserCalibration = cal;
+    liveSessionSummary.calibration_gyro = cal.gyro;
+    liveSessionSummary.calibration_accel = cal.accelerometer;
+    setBadge($("calGyroBadge"), cal.gyro.status);
+    $("calGyroMsg").textContent = cal.gyro.message;
+    setBadge($("calAccelBadge"), cal.accelerometer.status);
+    $("calAccelMsg").textContent = cal.accelerometer.message;
+
+    // Step 3: All 6 Guided Tilt Checks
+    const dirs = ["front", "back", "left", "right", "cw", "ccw"];
+    for (const d of dirs) {
+      if (sampleRunCancelled || !isConnected || !browserSim) return;
+      renderGuidedPrompt(d);
+      guidedCaptureSamples = [];
+      guidedCaptureActive = true;
+      browserSim.setMotion(`guided_${d}`);
+      await sleep(750);
+      if (sampleRunCancelled || !isConnected) return;
+      guidedCaptureActive = false;
+      const samples = guidedCaptureSamples.length >= 12 ? guidedCaptureSamples : liveHistory.slice(-45);
+      const res = window.GyroLiveEngine.evaluateGuidedTilt(d, samples, browserCalibration);
+      liveSessionSummary.guided_tilt_results[d] = res;
+      setBadge($("tiltGyroBadge"), res.gyro.status);
+      $("tiltGyroMsg").textContent = res.gyro.message;
+      setBadge($("tiltAccelBadge"), res.accelerometer.status);
+      $("tiltAccelMsg").textContent = res.accelerometer.message;
+      upsertTiltChip(res);
+      browserSim.setMotion("still");
+      await sleep(160);
+    }
+
+    // Step 4: Angle Hold Verification (Roll +25 deg for 2s)
+    if (sampleRunCancelled || !isConnected || !browserSim) return;
+    $("angleAxis").value = "roll";
+    $("angleTarget").value = "25";
+    $("angleTolerance").value = "3.0";
+    const startSample = liveHistory[liveHistory.length - 1];
+    if (startSample) {
+      browserAngleTracker = new window.GyroLiveEngine.AngleHoldTracker(
+        "roll", 25, 3.0, 2.0, browserCalibration, startSample
+      );
+      browserSim.setMotion("manual_pose", { roll: 25, pitch: 0, yaw: 0 });
+      await sleep(2350);
+      if (sampleRunCancelled || !isConnected) return;
+      const lastSnap = browserAngleTracker.update(browserAngleTracker.samples[browserAngleTracker.samples.length - 1]);
+      const out = browserAngleTracker.evaluateOutcomes(false, lastSnap.accel_measured_deg);
+      const angleRes = {
+        axis: browserAngleTracker.axis,
+        target_deg: browserAngleTracker.targetDeg,
+        tolerance_deg: browserAngleTracker.toleranceDeg,
+        gyro_measured_deg: Number(browserAngleTracker.gyroRelDeg.toFixed(2)),
+        accel_measured_deg: lastSnap.accel_measured_deg,
+        gyro_outcome: out.gyro,
+        accel_outcome: out.accelerometer,
+      };
+      liveSessionSummary.angle_test_results.push(angleRes);
+      browserAngleTracker = null;
+      setBadge($("angleGyroBadge"), angleRes.gyro_outcome.status);
+      $("angleGyroMsg").textContent = angleRes.gyro_outcome.message;
+      setBadge($("angleAccelBadge"), angleRes.accel_outcome.status);
+      $("angleAccelMsg").textContent = angleRes.accel_outcome.message;
+      browserSim.setMotion("still");
+    }
+
+    $("liveConnectionStatus").textContent = "SAMPLE FLIGHT CHECK COMPLETE — Simulated telemetry (no real hardware). Download PDF anytime.";
+  }
+
+  function upsertTiltChip(d) {
+    const existing = $("tiltSummaryGrid").querySelector(`[data-dir="${d.direction}"]`);
+    const chip = existing || document.createElement("span");
+    chip.className = "tilt-chip";
+    chip.dataset.dir = d.direction;
+    chip.innerHTML = `<strong>${d.direction.toUpperCase()}</strong>: G=<span class="badge badge-${d.gyro.status}">${d.gyro.status}</span> A=<span class="badge badge-${d.accelerometer.status}">${d.accelerometer.status}</span>`;
+    if (!existing) $("tiltSummaryGrid").appendChild(chip);
+  }
+
   function pushSimControl() {
-    if (activeMode !== "simulator" || !isConnected || !browserSim) return;
+    if ((activeMode !== "simulator" && activeEngine !== "browser_sim") || !isConnected || !browserSim) return;
     browserSim.setMotion($("simMotionSelect").value, {
       roll: Number($("simPoseRoll").value) || 0,
       pitch: Number($("simPosePitch").value) || 0,
@@ -900,7 +1152,8 @@
     const info = TILT_INFO[dir];
     $("guidedStepLabel").textContent = info.label;
     $("guidedStepHint").textContent = info.hint;
-    $("guidedArrowSvg").innerHTML = `<svg width="44" height="44" viewBox="0 0 54 54"><path d="${info.arrow}" fill="none" stroke="#0A4FD8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    $("guidedArrowSvg").innerHTML = `<svg width="44" height="44" viewBox="0 0 54 54"><path d="${info.arrow}" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    $("guidedArrowSvg").style.color = "var(--accent)";
   }
 
   function speak(text) {
@@ -916,9 +1169,9 @@
   }
 
   async function runCsvAnalysis(useSample) {
-    const active = getActiveProfile();
+    const active = getEffectiveConfig();
     const fd = new FormData();
-    const droneName = active.drone_name || "MyQuad-01";
+    const droneName = active.drone_name || "Drone";
     fd.append("drone_name", droneName);
     const rpm = Number($("csvRpm").value);
     const blades = Number($("csvBlades").value);
@@ -935,13 +1188,18 @@
       lastCsvRequestState = { useSample: true, sample_scenario: scen, fs_hz: fsHz, rpm, blade_count: blades, drone_name: droneName };
     } else {
       const f = $("csvFileInput").files[0];
-      if (!f) { alert("Please select a CSV file or click 'Run Sample'."); return; }
+      if (!f) { alert("Please select a .csv file or click 'Run sample'."); return; }
+      if (!f.name.toLowerCase().endsWith(".csv")) {
+        alert("Only .csv files are accepted.");
+        $("csvFileInput").value = "";
+        return;
+      }
       fd.append("file", f);
       lastCsvRequestState = { useSample: false, file: f, rpm, blade_count: blades, drone_name: droneName };
     }
 
     const res = await fetch("/api/csv/analyze", { method: "POST", body: fd });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     if (!res.ok) { alert(data.detail || "CSV analysis failed."); return; }
 
     lastCsvReport = data;
@@ -999,13 +1257,13 @@
 
     $("csvCausesList").innerHTML = d.likely_causes.map(c => `
       <div class="cause-item">
-        <strong>${c.cause}</strong> — <code>${c.likelihood_pct}%</code>
-        <p class="muted">${c.summary}</p>
-        <ul>${c.evidence.map(e => `<li>${e}</li>`).join("")}</ul>
+        <strong>${escapeHtml(c.cause)}</strong> — <code>${c.likelihood_pct}%</code>
+        <p class="muted">${escapeHtml(c.summary)}</p>
+        <ul>${c.evidence.map(e => `<li>${escapeHtml(e)}</li>`).join("")}</ul>
       </div>
     `).join("");
 
-    $("csvChecksList").innerHTML = d.recommended_checks.map(chk => `<li>${chk}</li>`).join("");
+    $("csvChecksList").innerHTML = d.recommended_checks.map(chk => `<li>${escapeHtml(chk)}</li>`).join("");
 
     $("csvAxesTable").innerHTML = `
       <tr><th>Axis</th><th>Unit</th><th>Raw Mean</th><th>RMS</th><th>Peak</th><th>Crest</th><th>Kurtosis</th><th>Flatness</th><th>Dom Hz</th></tr>
@@ -1017,13 +1275,13 @@
     $("csvAttrTable").innerHTML = `
       <tr><th>Feature</th><th>Observed</th><th>Healthy</th><th>Z-Score</th><th>IF %</th></tr>
       ${d.ai.feature_attributions.map(f => `
-        <tr><td>${f.label}</td><td>${f.observed_mean.toFixed(2)}</td><td>${f.healthy_mean.toFixed(2)}</td><td>${f.z_score.toFixed(2)}</td><td>${f.contribution_pct.toFixed(1)}%</td></tr>
+        <tr><td>${escapeHtml(f.label)}</td><td>${f.observed_mean.toFixed(2)}</td><td>${f.healthy_mean.toFixed(2)}</td><td>${f.z_score.toFixed(2)}</td><td>${f.contribution_pct.toFixed(1)}%</td></tr>
       `).join("")}
     `;
 
     $("csvRulesTable").innerHTML = d.rule_flags.length
       ? `<tr><th>Severity</th><th>Rule</th><th>Axis</th><th>Value</th></tr>` + d.rule_flags.map(r => `
-          <tr><td><span class="badge ${r.severity === "critical" ? "badge-red" : "badge-grey"}">${r.severity}</span></td><td>${r.title}</td><td>${r.axis_or_group}</td><td>${r.measured_value.toFixed(2)} ${r.unit}</td></tr>
+          <tr><td><span class="badge ${r.severity === "critical" ? "badge-red" : "badge-grey"}">${r.severity}</span></td><td>${escapeHtml(r.title)}</td><td>${r.axis_or_group}</td><td>${r.measured_value.toFixed(2)} ${r.unit}</td></tr>
         `).join("")
       : `<tr><td>No engineering threshold rules triggered.</td></tr>`;
 
@@ -1035,9 +1293,9 @@
     if (!lastCsvReport) return;
     const d = lastCsvReport;
     const markers = [];
-    if (d.mechanical.rotor_freq_hz) markers.push({ x: d.mechanical.rotor_freq_hz, label: `1X (${d.mechanical.rotor_freq_hz.toFixed(1)}Hz)`, color: "#111111", yOffset: 48 });
-    if (d.mechanical.rotor_2x_hz) markers.push({ x: d.mechanical.rotor_2x_hz, label: `2X (${d.mechanical.rotor_2x_hz.toFixed(1)}Hz)`, color: "#64748B", yOffset: 76 });
-    if (d.mechanical.bpf_hz) markers.push({ x: d.mechanical.bpf_hz, label: `BPF (${d.mechanical.bpf_hz.toFixed(1)}Hz)`, color: "#DB2777", yOffset: 48 });
+    if (d.mechanical.rotor_freq_hz) markers.push({ x: d.mechanical.rotor_freq_hz, label: `1X (${d.mechanical.rotor_freq_hz.toFixed(1)}Hz)`, yOffset: 48 });
+    if (d.mechanical.rotor_2x_hz) markers.push({ x: d.mechanical.rotor_2x_hz, label: `2X (${d.mechanical.rotor_2x_hz.toFixed(1)}Hz)`, yOffset: 76 });
+    if (d.mechanical.bpf_hz) markers.push({ x: d.mechanical.bpf_hz, label: `BPF (${d.mechanical.bpf_hz.toFixed(1)}Hz)`, yOffset: 48 });
 
     const mode = document.querySelector('input[name="specMode"]:checked').value;
     const logY = $("chkLogScale").checked;
@@ -1080,11 +1338,21 @@
     URL.revokeObjectURL(url);
   }
 
+  function capture3dSnapshotSafely() {
+    try {
+      const active = getEffectiveConfig();
+      drone3d.setDroneType(active.drone_type, active.other_rotor_count);
+      return drone3d.capturePngDataUrl();
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function downloadCsvPdfStateless() {
     if (!lastCsvRequestState) { alert("Run a CSV analysis first."); return; }
-    const active = getActiveProfile();
+    const active = getEffectiveConfig();
     const fd = new FormData();
-    const droneName = active.drone_name || lastCsvRequestState.drone_name || "MyQuad-01";
+    const droneName = active.drone_name || lastCsvRequestState.drone_name || "Drone";
     fd.append("drone_name", droneName);
     if (lastCsvRequestState.rpm > 0) fd.append("rpm", String(lastCsvRequestState.rpm));
     if (lastCsvRequestState.blade_count > 0) fd.append("blade_count", String(lastCsvRequestState.blade_count));
@@ -1098,9 +1366,15 @@
       fd.append("file", lastCsvRequestState.file);
     }
 
+    fd.append("profile_json", JSON.stringify(active));
+    if (liveSessionSummary) fd.append("live_summary_json", JSON.stringify(liveSessionSummary));
+    if (liveHistory.length) fd.append("samples_json", JSON.stringify(liveHistory.slice(-300)));
+    const snap = capture3dSnapshotSafely();
+    if (snap) fd.append("drone_3d_png", snap);
+
     const res = await fetch("/api/csv/report/pdf", { method: "POST", body: fd });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await safeParseJson(res);
       alert(err.detail || "Could not generate CSV PDF.");
       return;
     }
@@ -1110,36 +1384,62 @@
     triggerBlobDownload(blob, match ? match[1] : "GyroCheck_CSV_Report.pdf");
   }
 
-  async function downloadLivePdfPayload(summaryObj, sampleList) {
-    const summary = summaryObj || liveSessionSummary || createEmptyLiveSummary(getActiveProfile());
-    const droneName = summary.drone_name || getActiveProfile().drone_name || "MyQuad-01";
+  async function downloadLivePdfPayload(summaryObj, sampleList, drone3dPngOverride) {
+    // If CSV diagnostics were run in the same session, route via unified CSV+Live PDF so all 5 CSV charts are included too
+    if (!summaryObj && lastCsvRequestState) {
+      await downloadCsvPdfStateless();
+      return;
+    }
+    const profile = getActiveProfile() || getEffectiveConfig();
+    const summary = summaryObj || liveSessionSummary || createEmptyLiveSummary(profile);
+    const droneName = summary.drone_name || profile.drone_name || "Drone";
+    const snap = drone3dPngOverride !== undefined ? drone3dPngOverride : capture3dSnapshotSafely();
+
     const res = await fetch("/api/live/report/pdf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         drone_name: droneName,
+        profile,
         live_summary: summary,
         samples: (sampleList || liveHistory).slice(-350),
+        drone_3d_png: snap,
+        sample_mode: Boolean(summary.sample_mode || isSampleRun),
       }),
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await safeParseJson(res);
       alert(err.detail || "Could not generate Live PDF.");
       return;
     }
     const blob = await res.blob();
     const disp = res.headers.get("Content-Disposition") || "";
     const match = /filename="([^"]+)"/.exec(disp);
-    triggerBlobDownload(blob, match ? match[1] : "GyroCheck_Live_Report.pdf");
+    triggerBlobDownload(blob, match ? match[1] : "GyroCheck_Report.pdf");
   }
 
   // ---------------- EVENT WIRING ----------------
+  $("btnThemeToggle").onclick = () => {
+    const next = document.documentElement.dataset.theme === "night" ? "day" : "night";
+    applyTheme(next);
+  };
+
+  $("btnHomeNewTest").onclick = () => {
+    resetAllTestResultsKeepProfile();
+    const stage = $("homeCardsStage");
+    if (stage.dataset.spread === "true") {
+      // Gently replay 3D fan-out
+      setHomeSpread(false);
+      requestAnimationFrame(() => requestAnimationFrame(() => setHomeSpread(true)));
+    } else {
+      setHomeSpread(true);
+    }
+  };
+
   document.querySelectorAll("[data-nav-home]").forEach(btn => {
     btn.onclick = () => showView("home");
   });
-  $("brandHomeLink").onclick = () => showView("home");
 
-  $("btnNewTest").onclick = resetAllTestResultsKeepProfile;
   document.querySelectorAll("[data-new-test]").forEach(btn => {
     btn.onclick = resetAllTestResultsKeepProfile;
   });
@@ -1148,64 +1448,83 @@
   $("cardUploadCsv").onclick = () => showView("csv");
   $("cardSimulator").onclick = () => showView("simulator");
   $("liveTransportSelect").onchange = updateWebSerialNotice;
+
   $("btnClearHistory").onclick = () => {
     localStorage.removeItem(HISTORY_KEY);
     renderBrowserHistory();
   };
 
-  // Profile actions: Add, Edit, Delete, Export, Import
-  $("btnOpenSetup").onclick = () => openSetupModalForProfile(getActiveProfile(), false);
-  $("btnAddProfile").onclick = () => openSetupModalForProfile(
-    normalizeLegacySetup({ company_name: getActiveProfile().company_name, drone_name: `Drone-${profiles.length + 1}` }),
-    true
-  );
-  $("btnEditActiveProfile").onclick = () => openSetupModalForProfile(getActiveProfile(), false);
-  $("btnDeleteActiveProfile").onclick = async () => {
+  $("btnClearAllData").onclick = async () => {
+    await disconnectLive();
+    localStorage.removeItem(PROFILES_KEY);
+    localStorage.removeItem(ACTIVE_PROFILE_KEY);
+    localStorage.removeItem(SETUP_KEY);
+    localStorage.removeItem(HISTORY_KEY);
+    localStorage.removeItem(THRESHOLDS_KEY);
+    profiles = [];
+    activeProfileId = null;
+    resetAllTestResultsKeepProfile();
+    applyProfileToApp(null);
+    renderBrowserHistory();
+  };
+
+  // Profile actions: Add, Edit, Delete (works even on last profile -> 0 profiles), Export PDF, Export JSON
+  $("btnOpenSetup").onclick = () => {
     const active = getActiveProfile();
-    if (profiles.length <= 1) {
-      const reset = normalizeLegacySetup({ drone_name: "MyQuad-01" });
-      profiles = [reset];
-      await applyProfileToApp(reset, true);
-      return;
-    }
+    openSetupModalForProfile(active || {}, !active);
+  };
+  $("btnAddProfile").onclick = () => openSetupModalForProfile({}, true);
+  $("btnEditActiveProfile").onclick = () => {
+    const active = getActiveProfile();
+    if (active) openSetupModalForProfile(active, false);
+  };
+  $("btnDeleteActiveProfile").onclick = () => {
+    const active = getActiveProfile();
+    if (!active) return;
     profiles = profiles.filter(p => p.profile_id !== active.profile_id);
-    await applyProfileToApp(profiles[0], true);
+    if (profiles.length > 0) {
+      applyProfileToApp(profiles[0]);
+    } else {
+      applyProfileToApp(null);
+    }
+  };
+  $("btnExportProfilePdf").onclick = () => {
+    const active = getActiveProfile();
+    if (!active) return;
+    downloadLivePdfPayload(null, null);
   };
   $("btnExportProfiles").onclick = () => {
+    if (!profiles.length) return;
     const payload = { version: 1, exported_at: new Date().toISOString(), profiles };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const day = new Date().toISOString().slice(0, 10);
     triggerBlobDownload(blob, `gyrocheck_drone_profiles_${day}.json`);
   };
-  $("btnImportProfiles").onclick = () => $("profilesImportInput").click();
-  $("profilesImportInput").onchange = async (ev) => {
-    const file = ev.target.files?.[0];
-    if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text());
-      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.profiles) ? parsed.profiles : null);
-      if (!arr || !arr.length) throw new Error("No drone profiles found in JSON.");
-      const imported = arr.map(item => normalizeLegacySetup({ ...item, profile_id: item.profile_id || genId() }));
-      const byId = new Map(profiles.map(p => [p.profile_id, p]));
-      for (const p of imported) byId.set(p.profile_id, p);
-      profiles = Array.from(byId.values());
-      await applyProfileToApp(imported[0], true);
-    } catch (err) {
-      alert(`Could not import profiles: ${err?.message || err}`);
-    } finally {
-      $("profilesImportInput").value = "";
-    }
-  };
 
   $("btnCloseSetup").onclick = () => $("setupModal").classList.add("hidden");
   $("btnCancelSetup").onclick = () => $("setupModal").classList.add("hidden");
-  $("setupFirmware").onchange = applyValidSetupConstraints;
+  $("setupFirmware").onchange = () => {
+    applyValidSetupConstraints();
+    drone3d.setDroneType($("setupDroneType").value || "quadcopter", $("setupOtherRotorCount").value);
+  };
+  $("setupDroneType").onchange = () => {
+    syncOtherRotorCountVisibility();
+    drone3d.setDroneType($("setupDroneType").value || "quadcopter", $("setupOtherRotorCount").value);
+  };
+  $("setupOtherRotorCount").oninput = () => {
+    drone3d.setOtherRotorCount($("setupOtherRotorCount").value);
+  };
+  $("setupOtherRotorCount").onchange = () => {
+    drone3d.setOtherRotorCount($("setupOtherRotorCount").value);
+  };
   $("setupBoard").onchange = applyValidSetupConstraints;
   $("setupConnection").onchange = applyValidSetupConstraints;
   $("btnRefreshPorts").onclick = async () => {
-    const res = await fetch("/api/ports");
-    const d = await res.json();
-    populatePortList(d.ports || [], $("setupPortSelect").value);
+    try {
+      const res = await fetch("/api/ports");
+      const d = await res.json();
+      populatePortList(d.ports || [], $("setupPortSelect").value);
+    } catch (_) {}
   };
   $("btnSaveSetup").onclick = saveSetupFromModal;
   $("btnCopySketch").onclick = () => navigator.clipboard?.writeText($("esp32SketchText").textContent);
@@ -1246,7 +1565,8 @@
     else if (e.key === "ArrowDown") { e.preventDefault(); drone3d.nudgeCamera(0, 10); }
   });
 
-  $("btnLiveConnect").onclick = connectLive;
+  $("btnTrySampleDrone").onclick = runSampleDroneFlightCheck;
+  $("btnLiveConnect").onclick = () => { isSampleRun = false; $("sampleModeBanner").classList.add("hidden"); $("liveSampleBadge").classList.add("hidden"); connectLive(false); };
   $("btnLiveDisconnect").onclick = disconnectLive;
   $("simMotionSelect").onchange = pushSimControl;
   $("simFaultSelect").onchange = pushSimControl;
@@ -1261,11 +1581,11 @@
   });
 
   $("btnCalibrate").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
+    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/calibrate", { method: "POST" });
-      const d = await res.json();
-      if (!res.ok) { alert(d.detail); return; }
+      const d = await safeParseJson(res);
+      if (!res.ok) { alert(d.detail || "Calibration failed."); return; }
       setBadge($("calGyroBadge"), d.gyro.status); $("calGyroMsg").textContent = d.gyro.message;
       setBadge($("calAccelBadge"), d.accelerometer.status); $("calAccelMsg").textContent = d.accelerometer.message;
       return;
@@ -1287,10 +1607,10 @@
   });
 
   $("btnStartTiltStep").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
+    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
     if (activeEngine === "local_ws") {
       const res = await fetch(`/api/live/guided-tilt/start?direction=${selectedTiltDir}`, { method: "POST" });
-      if (!res.ok) { alert((await res.json()).detail); return; }
+      if (!res.ok) { alert((await safeParseJson(res)).detail); return; }
     } else {
       guidedCaptureSamples = [];
       guidedCaptureActive = true;
@@ -1310,7 +1630,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ direction: selectedTiltDir }),
       });
-      d = await res.json();
+      d = await safeParseJson(res);
       if (!res.ok) { alert(d.detail); return; }
     } else {
       guidedCaptureActive = false;
@@ -1325,17 +1645,11 @@
     setBadge($("tiltAccelBadge"), d.accelerometer.status);
     $("tiltAccelMsg").textContent = d.accelerometer.message;
     $("btnEvalTiltStep").disabled = true;
-
-    const existing = $("tiltSummaryGrid").querySelector(`[data-dir="${d.direction}"]`);
-    const chip = existing || document.createElement("span");
-    chip.className = "tilt-chip";
-    chip.dataset.dir = d.direction;
-    chip.innerHTML = `<strong>${d.direction.toUpperCase()}</strong>: G=<span class="badge badge-${d.gyro.status}">${d.gyro.status}</span> A=<span class="badge badge-${d.accelerometer.status}">${d.accelerometer.status}</span>`;
-    if (!existing) $("tiltSummaryGrid").appendChild(chip);
+    upsertTiltChip(d);
   };
 
   $("btnStartAngleTest").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator or Drone first."); return; }
+    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
     const axis = $("angleAxis").value;
     const target = Number($("angleTarget").value);
     const tol = Number($("angleTolerance").value);
@@ -1346,7 +1660,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ axis, target_deg: target, tolerance_deg: tol }),
       });
-      const d = await res.json();
+      const d = await safeParseJson(res);
       if (!res.ok) { alert(d.detail); return; }
     } else {
       const startSample = liveHistory[liveHistory.length - 1];
@@ -1365,7 +1679,7 @@
     let d;
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/angle-test/finish", { method: "POST" });
-      d = await res.json();
+      d = await safeParseJson(res);
       if (!res.ok) { alert(d.detail); return; }
     } else if (browserAngleTracker) {
       const lastSnap = browserAngleTracker.update(browserAngleTracker.samples[browserAngleTracker.samples.length - 1]);
@@ -1391,7 +1705,7 @@
     $("angleAccelMsg").textContent = d.accel_outcome.message;
   };
 
-  $("btnDownloadLivePdf").onclick = () => downloadLivePdfPayload(liveSessionSummary, liveHistory);
+  $("btnDownloadLivePdf").onclick = () => downloadLivePdfPayload(null, null);
   $("btnDownloadCsvPdf").onclick = downloadCsvPdfStateless;
 
   $("btnAnalyzeCsv").onclick = () => runCsvAnalysis(false);
@@ -1419,10 +1733,10 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ yaml_text: yamlText }),
     });
-    const d = await res.json();
+    const d = await safeParseJson(res);
     if (res.ok) {
       localStorage.setItem(THRESHOLDS_KEY, yamlText);
-      $("thresholdsSaveStatus").textContent = "Diagnostic thresholds validated and saved.";
+      $("thresholdsSaveStatus").textContent = "Diagnostic thresholds validated and saved in this browser.";
     } else {
       $("thresholdsSaveStatus").textContent = d.detail || "Save failed";
     }
@@ -1444,6 +1758,7 @@
   $("chkCsvShowRaw").onchange = redrawCsvCharts;
   $("csvSpecAxis").onchange = redrawCsvCharts;
 
+  initTheme();
   renderGuidedPrompt("front");
   renderBrowserHistory();
   loadSetup();

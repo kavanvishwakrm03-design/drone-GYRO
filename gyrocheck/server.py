@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import io
+import json
 import os
 import time
 from typing import Any
@@ -110,8 +111,12 @@ class AngleTestStartRequest(BaseModel):
 
 class LivePdfPayload(BaseModel):
     drone_name: str | None = None
-    live_summary: dict[str, Any]
+    profile: dict[str, Any] | None = None
+    live_summary: dict[str, Any] = Field(default_factory=dict)
     samples: list[dict[str, Any]] = Field(default_factory=list)
+    drone_3d_png: str | None = None
+    sample_mode: bool = False
+    csv_report: dict[str, Any] | None = None
 
 
 class AppRuntimeState:
@@ -216,7 +221,7 @@ def api_ports() -> dict[str, Any]:
 def api_get_setup() -> dict[str, Any]:
     vercel = is_vercel_env()
     return {
-        "setup": state.setup.model_dump(),
+        "setup": None,
         "valid_matrix": VALID_SETUP_MATRIX,
         "baudrate_options": BAUDRATE_OPTIONS,
         "labels": {
@@ -229,7 +234,7 @@ def api_get_setup() -> dict[str, Any]:
         "is_vercel": vercel,
         "esp32_wifi_allowed": not vercel,
         "esp32_wifi_disabled_reason": ESP32_WIFI_DISABLED_REASON,
-        "storage_mode": "browser_localStorage",
+        "storage_mode": "browser_only",
     }
 
 
@@ -240,16 +245,12 @@ def api_save_setup(setup: DroneSetupRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=msg)
     if is_vercel_env() and setup.connection == "wifi":
         raise HTTPException(status_code=400, detail=ESP32_WIFI_DISABLED_REASON)
-    # Do not write files on server; return validated config for browser localStorage persistence.
-    state.setup = setup
-    state.live_summary.drone_name = setup.drone_name
-    state.live_summary.company_name = setup.company_name
-    state.live_summary.drone_type = setup.drone_type
+    # Stateless validation only: never persist user profiles on server or disk.
     return {
         "ok": True,
         "message": msg,
         "setup": setup.model_dump(),
-        "storage_mode": "browser_localStorage",
+        "storage_mode": "browser_only",
     }
 
 
@@ -542,20 +543,28 @@ def api_live_pdf_report(
     drone_name: str | None = None,
     payload: LivePdfPayload | None = Body(default=None),
 ) -> Response:
-    """Statelessly build a Live Test PDF report from client payload (or local runtime fallback)."""
+    """Statelessly build a structured Profile & Live Test PDF report from client payload."""
     if payload is not None:
         summary = dict(payload.live_summary)
+        profile = dict(payload.profile) if payload.profile else {}
+        if payload.sample_mode:
+            summary["sample_mode"] = True
         if payload.drone_name or drone_name:
-            summary["drone_name"] = (payload.drone_name or drone_name or "MyQuad-01").strip()
+            summary["drone_name"] = (payload.drone_name or drone_name or profile.get("drone_name") or "Drone").strip()
+        for k in ("company_name", "drone_type", "other_rotor_count", "firmware", "board", "connection", "baudrate"):
+            if k in profile and profile[k] and not summary.get(k):
+                summary[k] = profile[k]
         samples_dicts = list(payload.samples[-400:])
+        drone_3d_png = payload.drone_3d_png
     else:
         summary = state.live_summary.to_dict()
         if drone_name:
             summary["drone_name"] = drone_name
         samples_dicts = [s.to_dict() for s in list(state.sample_buffer)[-400:]]
+        drone_3d_png = None
 
-    pdf_bytes = generate_live_pdf_report(summary, samples=samples_dicts)
-    filename = build_report_filename(str(summary.get("drone_name") or "MyQuad-01"), "live")
+    pdf_bytes = generate_live_pdf_report(summary, samples=samples_dicts, drone_3d_png=drone_3d_png)
+    filename = build_report_filename(str(summary.get("drone_name") or "Drone"), "live")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -764,6 +773,9 @@ async def _run_csv_pipeline_from_inputs(
     cfg = _resolve_config_from_yaml(thresholds_yaml)
 
     if file is not None:
+        fname = (file.filename or "").lower()
+        if fname and not fname.endswith(".csv"):
+            raise HTTPException(status_code=400, detail="Only .csv telemetry files are supported.")
         raw_bytes = await file.read()
         try:
             df_in = pd.read_csv(io.BytesIO(raw_bytes))
@@ -832,7 +844,7 @@ async def api_csv_analyze(
     fs_hz: float = Form(default=1000.0),
     rpm: float | None = Form(default=None),
     blade_count: int | None = Form(default=None),
-    drone_name: str = Form(default="MyQuad-01"),
+    drone_name: str = Form(default="Drone"),
     thresholds_yaml: str | None = Form(default=None),
 ) -> dict[str, Any]:
     report, dataset_label = await _run_csv_pipeline_from_inputs(
@@ -840,7 +852,7 @@ async def api_csv_analyze(
     )
     state.last_csv_report = report
     state.last_csv_label = dataset_label
-    state.last_csv_drone_name = drone_name.strip() or state.setup.drone_name
+    state.last_csv_drone_name = drone_name.strip() or "Drone"
     return _serialize_csv_report(report, dataset_label)
 
 
@@ -853,8 +865,12 @@ async def api_csv_pdf_report(
     blade_count: int | None = Form(default=None),
     drone_name: str | None = Form(default=None),
     thresholds_yaml: str | None = Form(default=None),
+    profile_json: str | None = Form(default=None),
+    live_summary_json: str | None = Form(default=None),
+    samples_json: str | None = Form(default=None),
+    drone_3d_png: str | None = Form(default=None),
 ) -> Response:
-    """Statelessly build CSV PDF report directly from form inputs (with local cache fallback)."""
+    """Statelessly build unified PDF report directly from form inputs (with local cache fallback)."""
     if file is not None or sample_scenario:
         report, dataset_label = await _run_csv_pipeline_from_inputs(
             file, sample_scenario, fs_hz, rpm, blade_count, thresholds_yaml
@@ -865,8 +881,39 @@ async def api_csv_pdf_report(
     else:
         raise HTTPException(status_code=400, detail="Provide a CSV file or sample_scenario to generate a PDF report.")
 
-    d_name = (drone_name or "").strip() or state.last_csv_drone_name or state.setup.drone_name
-    pdf_bytes = generate_pdf_report(report, dataset_label=dataset_label, drone_name=d_name)
+    live_summary: dict[str, Any] | None = None
+    live_samples: list[dict[str, Any]] | None = None
+    profile_dict: dict[str, Any] = {}
+    if profile_json:
+        try:
+            profile_dict = json.loads(profile_json)
+        except Exception:
+            profile_dict = {}
+    if live_summary_json:
+        try:
+            live_summary = json.loads(live_summary_json)
+        except Exception:
+            live_summary = None
+    if samples_json:
+        try:
+            live_samples = json.loads(samples_json)
+        except Exception:
+            live_samples = None
+
+    d_name = (drone_name or "").strip() or str(profile_dict.get("drone_name") or "").strip() or state.last_csv_drone_name or "Drone"
+    merged_summary = dict(profile_dict)
+    if live_summary:
+        merged_summary.update(live_summary)
+    merged_summary.setdefault("drone_name", d_name)
+
+    pdf_bytes = generate_pdf_report(
+        report,
+        dataset_label=dataset_label,
+        drone_name=d_name,
+        live_summary=merged_summary,
+        samples=live_samples,
+        drone_3d_png=drone_3d_png,
+    )
     filename = build_report_filename(d_name, "csv")
     return Response(
         content=pdf_bytes,

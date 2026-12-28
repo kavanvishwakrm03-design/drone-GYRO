@@ -25,11 +25,11 @@ from gyrocheck.server import app, state
 
 
 def _find_node() -> str | None:
-    found = shutil.which("node")
-    if found:
-        return found
     candidate = Path(r"C:\Users\MANISHA AS\AppData\Local\Programs\nodejs\node.exe")
-    return str(candidate) if candidate.exists() else None
+    if candidate.exists():
+        return str(candidate)
+    found = shutil.which("node.exe") or shutil.which("node")
+    return found
 
 
 def test_requirements_include_python_multipart_and_exclude_heavy_local_only_deps() -> None:
@@ -261,12 +261,103 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
 
 def test_ui_template_has_clean_design_and_required_controls() -> None:
     html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    assert (PROJECT_ROOT / "web" / "gyrocheck-logo.svg").exists()
+
     low = html.lower()
     assert "check motors are disarmed" in low
-    assert "btnSafetyStatus".lower() in low
-    assert "btnNewTest".lower() in low
+    assert "gyrocheck-logo.svg" in low
+    assert ">gc<" not in low
+    assert "btnhomenewtest" in low
+    assert "btnnavhome" in low
+    assert "btnthemetoggle" in low
+    assert "btntrysampledrone" in low
+    assert "btnclearalldata" in low
+    assert "coming soon" in low
+    assert 'accept=".csv,text/csv"' in low
+    assert "analyse csv" in low
+    assert "run sample" in low
     assert "not yet supported" in low
+    assert "btnsafetystatus" in low
     assert "laboura" not in low
     assert "vercel" not in low
-    assert "webserialapi" not in low
     assert "env:" not in low
+
+    # Profiles stay client-only with zero "Personal Fleet" fallback and zero server default profile
+    assert "personal fleet" not in (low + js.lower())
+    client = TestClient(app)
+    r_setup = client.get("/api/setup")
+    assert r_setup.status_code == 200
+    assert r_setup.json()["setup"] is None
+
+    # Editorial fonts & Titanium and Orange palette (no decorative blue theme)
+    assert "Fraunces" in html and "Plus+Jakarta+Sans" in html
+    assert "Fraunces" in css and "Plus Jakarta Sans" in css
+    assert "setupOtherRotorCount" in html
+    css_low = css.lower()
+    # Day tokens
+    for tok in ("#f2f2f0", "#ffffff", "#17181a", "#5c5f66", "#dadad6", "#e8590c"):
+        assert tok in css_low, f"Missing Day token {tok}"
+    # Night tokens
+    for tok in ("#101113", "#1a1c1f", "#a6a9b0", "#2c2f34", "#ff6b1a"):
+        assert tok in css_low, f"Missing Night token {tok}"
+    # Old palette removed
+    for old_tok in ("#f3ebdd", "#1f3d36", "#c4623f", "#111a18"):
+        assert old_tok not in css_low, f"Old palette token {old_tok} still present"
+    assert "#0a4fd8" not in css_low and "#eff6ff" in css_low  # safety-blue-soft kept ONLY on safety tokens
+
+
+def test_all_12_drone_types_geometry_rotor_counts() -> None:
+    node_bin = _find_node()
+    if node_bin is None:
+        pytest.skip("Node.js binary not found for JS unit test execution.")
+
+    js_script = f"""
+    const assert = require('assert');
+    const d3d = require({json.dumps(str(PROJECT_ROOT / "web" / "drone3d.js"))});
+    const spec = d3d.getAircraftGeometrySpec;
+
+    const expected = [
+      ["tricopter", 3, 3],
+      ["quadcopter", 4, 4],
+      ["hexacopter", 6, 6],
+      ["octocopter", 8, 8],
+      ["y6", 3, 6],
+      ["x8", 4, 8],
+      ["vtol_quadplane", 4, 5],
+      ["tiltrotor", 2, 2],
+      ["tailsitter", 0, 2],
+      ["fixed_wing", 0, 1],
+      ["helicopter", 0, 2],
+    ];
+
+    for (const [dtype, expArms, expRotors] of expected) {{
+      const s = spec(dtype);
+      assert.strictEqual(s.armCount, expArms, `${{dtype}} armCount expected ${{expArms}}, got ${{s.armCount}}`);
+      assert.strictEqual(s.rotorCount, expRotors, `${{dtype}} rotorCount expected ${{expRotors}}, got ${{s.rotorCount}}`);
+    }}
+
+    // Special structural checks
+    assert.strictEqual(spec("y6").coaxial, true);
+    assert.strictEqual(spec("x8").coaxial, true);
+    assert.strictEqual(spec("vtol_quadplane").pusher, true);
+    assert.strictEqual(spec("tiltrotor").tilting, true);
+    assert.strictEqual(spec("tailsitter").upright, true);
+    assert.strictEqual(spec("helicopter").mainRotor, true);
+    assert.strictEqual(spec("helicopter").tailRotor, true);
+
+    // Other dynamic rotor count + bounds clamping
+    assert.strictEqual(spec("other", 5).rotorCount, 5);
+    assert.strictEqual(spec("other", 5).armCount, 5);
+    assert.strictEqual(spec("other", 12).rotorCount, 12);
+    assert.strictEqual(spec("other", 0).rotorCount, 1);
+    assert.strictEqual(spec("other", "bad").rotorCount, 4);
+    assert.strictEqual(spec("other", 20).rotorCount, 16);
+
+    console.log("GEOMETRY_SPEC_OK");
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node geometry test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    assert "GEOMETRY_SPEC_OK" in proc.stdout

@@ -20,6 +20,13 @@
     tilt_min_rate_dps: 15.0,
     tilt_cross_axis_max_ratio: 0.55,
     frozen_std_epsilon: 1e-5,
+    hover_duration_s: 5.0,
+    hover_max_gyro_drift_dps: 2.0,
+    hover_max_gyro_noise_dps: 2.5,
+    hover_max_accel_tilt_deg: 6.0,
+    forward_hold_duration_s: 3.0,
+    forward_min_pitch_deg: 12.0,
+    step_movement_timeout_s: 4.5,
   };
 
   function wrap180(deg) {
@@ -129,8 +136,9 @@
       const dtM = Math.max(0, (nowMs - this.motionStartT) / 1000.0);
       const ramp = Math.sin(Math.min(dtM / 1.1, 1.0) * (Math.PI / 2.0));
       switch (this.motionMode) {
-        case "guided_front": return { r: 0, p: -24.0 * ramp, y: this.yaw };
-        case "guided_back":  return { r: 0, p: 24.0 * ramp, y: this.yaw };
+        case "guided_hover":   return { r: 0, p: 0, y: this.yaw };
+        case "guided_front":   return { r: 0, p: -24.0 * ramp, y: this.yaw };
+        case "guided_back":    return { r: 0, p: 24.0 * ramp, y: this.yaw };
         case "guided_left":  return { r: -24.0 * ramp, p: 0, y: this.yaw };
         case "guided_right": return { r: 24.0 * ramp, p: 0, y: this.yaw };
         case "guided_cw":    return { r: 0, p: 0, y: wrap180(this.motionStartYaw + 26.0 * dtM) };
@@ -287,21 +295,61 @@
   function evaluateGuidedTilt(direction, samples, cal, cfg = DEFAULT_LIVE_CFG) {
     const lt = { ...DEFAULT_LIVE_CFG, ...(cfg || {}) };
     if (samples.length < 12) {
-      const msg = "Not enough samples captured for tilt evaluation; retry step.";
+      const msg = "Not enough samples captured for evaluation; retry step.";
       return {
         direction,
+        no_movement: false,
         gyro: { sensor: "gyro", status: "grey", reason: "unclear", message: msg },
         accelerometer: { sensor: "accelerometer", status: "grey", reason: "unclear", message: msg },
       };
     }
 
+    // Hover (stay still): PASS only if drift and noise stay within editable limits
+    if (direction === "hover") {
+      const bias = (cal && cal.gyro_bias_dps) || [0, 0, 0];
+      const aOff = (cal && cal.accel_offset_deg) || [0, 0];
+      const gx = samples.map((s) => s.gx - bias[0]);
+      const gy = samples.map((s) => s.gy - bias[1]);
+      const gz = samples.map((s) => s.gz - bias[2]);
+      const gNoise = Math.max(std(samples.map((s) => s.gx)), std(samples.map((s) => s.gy)), std(samples.map((s) => s.gz)));
+      const gDrift = Math.max(Math.abs(mean(gx)), Math.abs(mean(gy)), Math.abs(mean(gz)));
+
+      let gOut;
+      if (gNoise < lt.frozen_std_epsilon) {
+        gOut = { sensor: "gyro", status: "red", reason: "frozen", message: "Gyro output frozen during Hover check." };
+      } else if (gNoise > lt.hover_max_gyro_noise_dps) {
+        gOut = { sensor: "gyro", status: "red", reason: "noise", message: `Gyro noise too high for Hover (std=${gNoise.toFixed(2)} > ${lt.hover_max_gyro_noise_dps.toFixed(1)} deg/s).` };
+      } else if (gDrift > lt.hover_max_gyro_drift_dps) {
+        gOut = { sensor: "gyro", status: "red", reason: "drift", message: `Gyro drift too high during Hover (${gDrift.toFixed(2)} > ${lt.hover_max_gyro_drift_dps.toFixed(1)} deg/s).` };
+      } else {
+        gOut = { sensor: "gyro", status: "green", reason: "none", message: `Hover gyro passed (drift=${gDrift.toFixed(2)} deg/s, noise=${gNoise.toFixed(2)} deg/s).` };
+      }
+
+      const aNoise = Math.max(std(samples.map((s) => s.ax)), std(samples.map((s) => s.ay)), std(samples.map((s) => s.az)));
+      const maxTilt = Math.max(...samples.map((s) => {
+        const t = accelToTiltDeg(s.ax, s.ay, s.az);
+        return Math.max(Math.abs(t.roll - aOff[0]), Math.abs(t.pitch - aOff[1]));
+      }));
+      let aOut;
+      if (aNoise < lt.frozen_std_epsilon) {
+        aOut = { sensor: "accelerometer", status: "red", reason: "frozen", message: "Accelerometer output frozen during Hover check." };
+      } else if (maxTilt > lt.hover_max_accel_tilt_deg) {
+        aOut = { sensor: "accelerometer", status: "red", reason: "drift", message: `Drone did not stay level during Hover (max tilt=${maxTilt.toFixed(1)}° > ${lt.hover_max_accel_tilt_deg.toFixed(1)}°).` };
+      } else if (aNoise > lt.still_accel_noise_max_mps2) {
+        aOut = { sensor: "accelerometer", status: "red", reason: "noise", message: `Accelerometer noise too high during Hover (std=${aNoise.toFixed(2)} m/s²).` };
+      } else {
+        aOut = { sensor: "accelerometer", status: "green", reason: "none", message: `Hover accel passed (max tilt=${maxTilt.toFixed(1)}°, noise=${aNoise.toFixed(2)} m/s²).` };
+      }
+      return { direction, no_movement: false, gyro: gOut, accelerometer: aOut };
+    }
+
     const specs = {
-      front: { idx: 1, sign: -1, label: "Pitch Forward (Nose Down)" },
-      back:  { idx: 1, sign: +1, label: "Pitch Back (Nose Up)" },
-      left:  { idx: 0, sign: -1, label: "Roll Left" },
-      right: { idx: 0, sign: +1, label: "Roll Right" },
-      cw:    { idx: 2, sign: +1, label: "Yaw Clockwise" },
-      ccw:   { idx: 2, sign: -1, label: "Yaw Anticlockwise" },
+      front:   { idx: 1, sign: -1, label: "Pitch Forward (Nose Down)" },
+      back:    { idx: 1, sign: +1, label: "Pitch Back (Nose Up)" },
+      left:    { idx: 0, sign: -1, label: "Roll Left" },
+      right:   { idx: 0, sign: +1, label: "Roll Right" },
+      cw:      { idx: 2, sign: +1, label: "Yaw Clockwise" },
+      ccw:     { idx: 2, sign: -1, label: "Yaw Anticlockwise" },
     };
     const spec = specs[direction];
     const bias = (cal && cal.gyro_bias_dps) || [0, 0, 0];
@@ -397,7 +445,9 @@
       }
     }
 
-    return { direction, gyro: gOut, accelerometer: aOut };
+    const noMovement = (gOut.reason === "no_response" && (direction === "cw" || direction === "ccw" || aOut.reason === "no_response"))
+      || (gOut.reason === "no_response" && direction !== "hover");
+    return { direction, no_movement: noMovement, gyro: gOut, accelerometer: aOut };
   }
 
   class AngleHoldTracker {

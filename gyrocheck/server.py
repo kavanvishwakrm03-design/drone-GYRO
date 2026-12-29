@@ -1,19 +1,21 @@
-"""FastAPI backend for Drone GyroCheck AI (Vercel serverless + local mode compatible)."""
+"""FastAPI backend for True Axis (Vercel serverless + local mode compatible)."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import io
 import json
+import logging
 import os
 import time
 from typing import Any
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import numpy as np
 import pandas as pd
@@ -180,7 +182,89 @@ async def lifespan(_app: FastAPI):
         state.adapter = None
 
 
-app = FastAPI(title="Drone GyroCheck AI", version="2.1.0", lifespan=lifespan)
+_logger = logging.getLogger("true_axis")
+
+APP_DEBUG = os.environ.get("APP_DEBUG", "0").strip() == "1"
+ENABLE_API_DOCS = os.environ.get("ENABLE_API_DOCS", "0").strip() == "1"
+MAX_UPLOAD_BYTES = max(1024, int(os.environ.get("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))))
+RATE_LIMIT_PER_MIN = max(10, int(os.environ.get("RATE_LIMIT_PER_MIN", "120")))
+_DEFAULT_ALLOWED_ORIGINS = "http://localhost:8501,http://127.0.0.1:8501"
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", _DEFAULT_ALLOWED_ORIGINS).split(",")
+    if o.strip() and o.strip() != "*"
+]
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _sanitize_text(val: str | None, max_len: int = 80) -> str:
+    raw = str(val or "").strip()
+    cleaned = "".join(ch for ch in raw if ch >= " " or ch == "\t")
+    return cleaned[:max_len]
+
+
+app = FastAPI(
+    title="True Axis",
+    version="2.2.0",
+    debug=APP_DEBUG,
+    docs_url="/docs" if ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.middleware("http")
+async def security_headers_and_rate_limit(request: Request, call_next):
+    # Basic per-IP sliding window rate limit on API routes
+    path = request.url.path
+    if path.startswith("/api/"):
+        client_ip = (request.client.host if request.client else "unknown")
+        now = time.monotonic()
+        bucket = _rate_buckets[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_PER_MIN:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests. Please wait a moment and try again."},
+            )
+        bucket.append(now)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    # Keep Web Serial enabled for same-origin hardware testing; disable unused sensors
+    response.headers["Permissions-Policy"] = "serial=(self), camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' ws: wss:; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self';"
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def friendly_exception_handler(_request: Request, exc: Exception):
+    _logger.error("Unhandled server error: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong while processing your request. Please try again."},
+    )
 
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -776,12 +860,17 @@ async def _run_csv_pipeline_from_inputs(
         fname = (file.filename or "").lower()
         if fname and not fname.endswith(".csv"):
             raise HTTPException(status_code=400, detail="Only .csv telemetry files are supported.")
-        raw_bytes = await file.read()
+        raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            max_mb = MAX_UPLOAD_BYTES / (1024 * 1024)
+            raise HTTPException(status_code=413, detail=f"CSV file is too large. Maximum allowed size is {max_mb:.1f} MB.")
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="The uploaded CSV file is empty.")
         try:
             df_in = pd.read_csv(io.BytesIO(raw_bytes))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not parse CSV file: {exc}")
-        dataset_label = f"Uploaded: {file.filename or 'telemetry.csv'}"
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not parse the CSV file. Check that it contains valid comma-separated telemetry rows.")
+        dataset_label = f"Uploaded: {_sanitize_text(os.path.basename(file.filename or 'telemetry.csv'), 64)}"
     elif sample_scenario:
         if sample_scenario == "hand_tilt":
             s = generate_hand_tilt_sample(fs_hz=min(fs_hz, 400.0))

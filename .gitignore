@@ -24,6 +24,7 @@ dist/
 # Environment variables & local secrets
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 

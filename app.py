@@ -1,4 +1,4 @@
-"""Launch entry point for Drone GyroCheck AI on http://localhost:8501."""
+"""Launch entry point for True Axis on http://localhost:8501."""
 
 from __future__ import annotations
 

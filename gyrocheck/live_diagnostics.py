@@ -16,7 +16,7 @@ from gyrocheck.models import (
 )
 
 GRAVITY = 9.80665
-TiltDirection = Literal["front", "back", "left", "right", "cw", "ccw"]
+TiltDirection = Literal["hover", "front", "back", "left", "right", "cw", "ccw"]
 AxisChoice = Literal["roll", "pitch", "yaw"]
 
 
@@ -181,8 +181,9 @@ def evaluate_guided_tilt(
     config: dict[str, Any],
 ) -> tuple[SensorCheckOutcome, SensorCheckOutcome]:
     """
-    Evaluate a guided tilt step ('front', 'back', 'left', 'right', 'cw', 'ccw')
+    Evaluate a guided check step ('hover', 'forward', 'front', 'back', 'left', 'right', 'cw', 'ccw')
     with separate diagnostics for gyro and accelerometer.
+    No movement is PASS only for 'hover'.
     """
     lt = config["live_test"]
     eps = float(lt["frozen_std_epsilon"])
@@ -191,7 +192,7 @@ def evaluate_guided_tilt(
     max_cross = float(lt["tilt_cross_axis_max_ratio"])
 
     if len(samples) < 12:
-        msg = "Not enough samples captured for tilt evaluation; retry step."
+        msg = "Not enough samples captured for evaluation; retry step."
         return (
             SensorCheckOutcome("gyro", "grey", "unclear", msg),
             SensorCheckOutcome("accelerometer", "grey", "unclear", msg),
@@ -208,6 +209,38 @@ def evaluate_guided_tilt(
 
     g_std = np.std(g_raw, axis=0)
     a_std = np.std(a, axis=0)
+
+    # Special case: Hover (stay still) — PASS only if drift & noise stay within editable limits
+    if direction == "hover":
+        max_g_noise = float(lt.get("hover_max_gyro_noise_dps", lt["still_gyro_noise_max_dps"]))
+        max_g_drift = float(lt.get("hover_max_gyro_drift_dps", 2.0))
+        max_a_tilt = float(lt.get("hover_max_accel_tilt_deg", lt["still_level_tilt_max_deg"]))
+        g_noise = float(np.max(g_std))
+        g_drift = float(np.max(np.abs(np.mean(g, axis=0))))
+
+        if g_noise < eps:
+            g_out = SensorCheckOutcome("gyro", "red", "frozen", "Gyro output frozen during Hover check.", g_noise, eps, "deg/s")
+        elif g_noise > max_g_noise:
+            g_out = SensorCheckOutcome("gyro", "red", "noise", f"Gyro noise too high for Hover (std={g_noise:.2f} > {max_g_noise:.1f} deg/s).", g_noise, max_g_noise, "deg/s")
+        elif g_drift > max_g_drift:
+            g_out = SensorCheckOutcome("gyro", "red", "drift", f"Gyro drift too high during Hover ({g_drift:.2f} > {max_g_drift:.1f} deg/s).", g_drift, max_g_drift, "deg/s")
+        else:
+            g_out = SensorCheckOutcome("gyro", "green", "none", f"Hover gyro passed (drift={g_drift:.2f} deg/s, noise={g_noise:.2f} deg/s).", g_drift, max_g_drift, "deg/s")
+
+        a_noise = float(np.max(a_std))
+        tilts = np.array([accel_to_tilt_deg(float(row[0]), float(row[1]), float(row[2])) for row in a])
+        tilts[:, 0] -= calibration.accel_roll_offset_deg
+        tilts[:, 1] -= calibration.accel_pitch_offset_deg
+        max_tilt = float(np.max(np.abs(tilts)))
+        if a_noise < eps:
+            a_out = SensorCheckOutcome("accelerometer", "red", "frozen", "Accelerometer output frozen during Hover check.", a_noise, eps, "m/s^2")
+        elif max_tilt > max_a_tilt:
+            a_out = SensorCheckOutcome("accelerometer", "red", "drift", f"Drone did not stay level during Hover (max tilt={max_tilt:.1f} deg > {max_a_tilt:.1f} deg).", max_tilt, max_a_tilt, "deg")
+        elif a_noise > float(lt["still_accel_noise_max_mps2"]):
+            a_out = SensorCheckOutcome("accelerometer", "red", "noise", f"Accelerometer noise too high during Hover (std={a_noise:.2f} m/s^2).", a_noise, float(lt["still_accel_noise_max_mps2"]), "m/s^2")
+        else:
+            a_out = SensorCheckOutcome("accelerometer", "green", "none", f"Hover accel passed (max tilt={max_tilt:.1f} deg, noise={a_noise:.2f} m/s^2).", max_tilt, max_a_tilt, "deg")
+        return g_out, a_out
 
     # Integrate calibrated gyro around each axis relative to start of guided step
     g_integ = np.cumsum(g * dt[:, None], axis=0)

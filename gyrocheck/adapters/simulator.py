@@ -13,6 +13,7 @@ from gyrocheck.models import ArmState, CanonicalIMUSample
 
 SimMotionMode = Literal[
     "still",
+    "guided_hover",
     "guided_front",
     "guided_back",
     "guided_left",
@@ -141,7 +142,7 @@ class SimulatorAdapter(IMUAdapter):
         # Smooth ramp up to ~25 deg over ~1.2 s and hold
         ramp = math.sin(min(dt_m / 1.5, 1.0) * math.pi / 2.0)
 
-        if self._motion_mode == "still":
+        if self._motion_mode in ("still", "guided_hover"):
             return 0.0, 0.0, self._yaw_deg
         if self._motion_mode == "guided_front":
             return 0.0, -24.0 * ramp, self._yaw_deg

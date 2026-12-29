@@ -116,7 +116,7 @@ WIFI_CAPABLE_BOARDS = frozenset({"esp32", "esp32_s3"})
 # Strict setup compatibility matrix covering working firmware x board x airframe x connection combinations
 VALID_SETUP_MATRIX: dict[str, dict[str, Any]] = {
     "ardupilot": {
-        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "other"],
+        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "esp32", "other"],
         "connections": ["usb"],
         "drone_types": ALL_DRONE_TYPES,
         "protocol": "MAVLink v2",
@@ -124,7 +124,7 @@ VALID_SETUP_MATRIX: dict[str, dict[str, Any]] = {
         "candidate_bauds": [115200, 57600, 921600, 230400, 460800, 38400, 19200, 9600],
     },
     "px4": {
-        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "other"],
+        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "esp32", "other"],
         "connections": ["usb"],
         "drone_types": ALL_DRONE_TYPES,
         "protocol": "MAVLink v2",
@@ -132,7 +132,7 @@ VALID_SETUP_MATRIX: dict[str, dict[str, Any]] = {
         "candidate_bauds": [115200, 57600, 921600, 230400, 460800, 38400, 19200, 9600],
     },
     "betaflight": {
-        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32_g4", "stm32", "other"],
+        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32_g4", "stm32", "esp32", "other"],
         "connections": ["usb"],
         "drone_types": ["tricopter", "quadcopter", "hexacopter", "octocopter", "y6", "x8", "fixed_wing", "other"],
         "protocol": "MSP v1",
@@ -140,7 +140,7 @@ VALID_SETUP_MATRIX: dict[str, dict[str, Any]] = {
         "candidate_bauds": [115200, 250000, 57600, 230400, 460800, 921600, 38400, 19200, 9600],
     },
     "inav": {
-        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "other"],
+        "boards": ["stm32_f4", "stm32_f7", "stm32_h7", "stm32", "esp32", "other"],
         "connections": ["usb"],
         "drone_types": ["tricopter", "quadcopter", "hexacopter", "octocopter", "y6", "x8", "vtol_quadplane", "tailsitter", "fixed_wing", "other"],
         "protocol": "MSP v1",
@@ -227,6 +227,13 @@ class DroneSetupRequest(BaseModel):
     simulated_firmware_override: str | None = None
     rpm: float | None = 6000.0
     blade_count: int | None = 3
+
+    @field_validator("company_name", "drone_name", mode="before")
+    @classmethod
+    def _sanitize_names(cls, val: Any) -> str:
+        s = str(val or "").strip()
+        # Strip ASCII control characters to prevent log/PDF/HTML control injection
+        return "".join(ch for ch in s if ch >= " " or ch == "\t")
 
     @field_validator("baudrate", mode="before")
     @classmethod

@@ -1,11 +1,12 @@
 (() => {
   const TILT_INFO = {
-    front: { label: "Tilt Front (Nose Down)", hint: "Pitch nose down smoothly ~25 deg.", arrow: "M27 8 L27 44 M15 32 L27 44 L39 32" },
-    back:  { label: "Tilt Back (Nose Up)",   hint: "Pitch nose up smoothly ~25 deg.",   arrow: "M27 46 L27 10 M15 22 L27 10 L39 22" },
-    left:  { label: "Tilt Left (Left Wing Down)", hint: "Roll left wing down ~25 deg.", arrow: "M46 27 L10 27 M22 15 L10 27 L22 39" },
-    right: { label: "Tilt Right (Right Wing Down)", hint: "Roll right wing down ~25 deg.", arrow: "M8 27 L44 27 M32 15 L44 27 L32 39" },
-    cw:    { label: "Yaw Clockwise",         hint: "Rotate clockwise from top ~30 deg.", arrow: "M16 18 A14 14 0 1 1 18 38 M35 14 L41 21 L32 22" },
-    ccw:   { label: "Yaw Anticlockwise",     hint: "Rotate anticlockwise from top ~30 deg.", arrow: "M38 18 A14 14 0 1 0 36 38 M19 14 L13 21 L22 22" },
+    hover:   { label: "Hover (stay still)", durationS: 5.0, hint: "Keep the drone flat and still on a level surface for 5 seconds. Pass if drift and noise stay within limits.", arrow: "M27 12 A15 15 0 1 0 27 42 A15 15 0 1 0 27 12 M27 23 A4 4 0 1 0 27 31 A4 4 0 1 0 27 23" },
+    front:   { label: "Tilt Front (Nose Down)", durationS: 2.5, hint: "Pitch nose down smoothly ~25 deg.", arrow: "M27 8 L27 44 M15 32 L27 44 L39 32" },
+    back:    { label: "Tilt Back (Nose Up)",   durationS: 2.5, hint: "Pitch nose up smoothly ~25 deg.",   arrow: "M27 46 L27 10 M15 22 L27 10 L39 22" },
+    left:    { label: "Tilt Left (Left Wing Down)", durationS: 2.5, hint: "Roll left wing down ~25 deg.", arrow: "M46 27 L10 27 M22 15 L10 27 L22 39" },
+    right:   { label: "Tilt Right (Right Wing Down)", durationS: 2.5, hint: "Roll right wing down ~25 deg.", arrow: "M8 27 L44 27 M32 15 L44 27 L32 39" },
+    cw:      { label: "Yaw Clockwise",         durationS: 2.5, hint: "Rotate clockwise from top ~30 deg.", arrow: "M16 18 A14 14 0 1 1 18 38 M35 14 L41 21 L32 22" },
+    ccw:     { label: "Yaw Anticlockwise",     durationS: 2.5, hint: "Rotate anticlockwise from top ~30 deg.", arrow: "M38 18 A14 14 0 1 0 36 38 M19 14 L13 21 L22 22" },
   };
 
   const DRONE_TYPE_FALLBACK = {
@@ -93,10 +94,72 @@
 
   let lastCsvReport = null;
   let lastCsvRequestState = null;
+  let tiltCountdownTimer = null;
 
   const drone3d = new window.Drone3DRenderer(document.getElementById("drone3dCanvas"));
 
   function $(id) { return document.getElementById(id); }
+
+  // ---------------- STYLED IN-APP DIALOGS (NO BROWSER alert/confirm/prompt) ----------------
+  function closeAppDialog() {
+    $("appDialogModal").classList.add("hidden");
+  }
+
+  function showAppDialog({ title = "Notice", message = "", buttons = null } = {}) {
+    $("appDialogTitle").textContent = title;
+    $("appDialogMessage").textContent = message;
+    const actionsEl = $("appDialogActions");
+    actionsEl.innerHTML = "";
+    const list = buttons && buttons.length
+      ? buttons
+      : [{ label: "OK", variant: "btn-primary", onClick: closeAppDialog }];
+    for (const b of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn btn-sm ${b.variant || "btn-secondary"}`;
+      btn.textContent = b.label;
+      btn.onclick = () => {
+        closeAppDialog();
+        if (typeof b.onClick === "function") b.onClick();
+      };
+      actionsEl.appendChild(btn);
+    }
+    $("appDialogModal").classList.remove("hidden");
+  }
+
+  function showNotConnectedDialog() {
+    showAppDialog({
+      title: "Drone not connected",
+      message: "Connect a flight controller over USB or launch the built-in Simulator before running live IMU checks.",
+      buttons: [
+        {
+          label: "Connect",
+          variant: "btn-primary",
+          onClick: () => {
+            showView("live");
+            connectLive(false);
+          },
+        },
+        {
+          label: "Use Simulator",
+          variant: "btn-accent",
+          onClick: () => {
+            showView("simulator");
+            connectLive(true);
+          },
+        },
+        { label: "Cancel", variant: "btn-ghost" },
+      ],
+    });
+  }
+
+  function stopTiltCountdown() {
+    if (tiltCountdownTimer) {
+      clearInterval(tiltCountdownTimer);
+      tiltCountdownTimer = null;
+    }
+    $("guidedCountdownBadge").classList.add("hidden");
+  }
 
   function setBadge(el, status, customText) {
     if (!el) return;
@@ -334,6 +397,7 @@
   function closeAllModals() {
     $("setupModal").classList.add("hidden");
     $("safetyModal").classList.add("hidden");
+    $("appDialogModal").classList.add("hidden");
   }
 
   function setHomeSpread(spread) {
@@ -348,8 +412,8 @@
     document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
 
     const onHome = name === "home";
-    $("btnNavHome").classList.toggle("hidden", onHome);
-    $("btnTopNewTest").classList.toggle("hidden", onHome);
+    const navHomeEl = $("btnNavHome");
+    if (navHomeEl) navHomeEl.classList.toggle("hidden", onHome);
 
     if (onHome) {
       $("viewHome").classList.add("active");
@@ -402,6 +466,8 @@
     $("tiltAccelMsg").textContent = "Run a guided tilt step.";
     $("tiltSummaryGrid").innerHTML = "";
     $("btnEvalTiltStep").disabled = true;
+    stopTiltCountdown();
+    $("noMovementBanner").classList.add("hidden");
 
     $("angleHoldBar").style.width = "0%";
     $("angleHoldStatus").textContent = "Ready (hold target within tolerance for 2.0s)";
@@ -1058,15 +1124,15 @@
     setBadge($("calAccelBadge"), cal.accelerometer.status);
     $("calAccelMsg").textContent = cal.accelerometer.message;
 
-    // Step 3: All 6 Guided Tilt Checks
-    const dirs = ["front", "back", "left", "right", "cw", "ccw"];
+    // Step 3: Guided Checks (Hover and all 6 directions)
+    const dirs = ["hover", "front", "back", "left", "right", "cw", "ccw"];
     for (const d of dirs) {
       if (sampleRunCancelled || !isConnected || !browserSim) return;
       renderGuidedPrompt(d);
       guidedCaptureSamples = [];
       guidedCaptureActive = true;
       browserSim.setMotion(`guided_${d}`);
-      await sleep(750);
+      await sleep(d === "hover" ? 950 : 750);
       if (sampleRunCancelled || !isConnected) return;
       guidedCaptureActive = false;
       const samples = guidedCaptureSamples.length >= 12 ? guidedCaptureSamples : liveHistory.slice(-45);
@@ -1122,7 +1188,15 @@
     const chip = existing || document.createElement("span");
     chip.className = "tilt-chip";
     chip.dataset.dir = d.direction;
-    chip.innerHTML = `<strong>${d.direction.toUpperCase()}</strong>: G=<span class="badge badge-${d.gyro.status}">${d.gyro.status}</span> A=<span class="badge badge-${d.accelerometer.status}">${d.accelerometer.status}</span>`;
+    if (d.skipped || d.verdict === "Not tested") {
+      chip.innerHTML = `<strong>${escapeHtml(d.direction.toUpperCase())}</strong>: <span class="badge badge-grey">Not tested</span>`;
+    } else {
+      const gS = d.gyro?.status || "grey";
+      const aS = d.accelerometer?.status || "grey";
+      const vTxt = (gS === "green" && aS === "green") ? "PASS" : (gS === "red" || aS === "red") ? "FAIL" : "RETRY";
+      const vCls = vTxt === "PASS" ? "badge-green" : vTxt === "FAIL" ? "badge-red" : "badge-grey";
+      chip.innerHTML = `<strong>${escapeHtml(d.direction.toUpperCase())}</strong>: <span class="badge ${vCls}">${vTxt}</span>`;
+    }
     if (!existing) $("tiltSummaryGrid").appendChild(chip);
   }
 
@@ -1149,11 +1223,12 @@
   function renderGuidedPrompt(dir) {
     selectedTiltDir = dir;
     document.querySelectorAll(".dir-btn").forEach(b => b.classList.toggle("active", b.dataset.dir === dir));
-    const info = TILT_INFO[dir];
+    const info = TILT_INFO[dir] || TILT_INFO.front;
     $("guidedStepLabel").textContent = info.label;
     $("guidedStepHint").textContent = info.hint;
     $("guidedArrowSvg").innerHTML = `<svg width="44" height="44" viewBox="0 0 54 54"><path d="${info.arrow}" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     $("guidedArrowSvg").style.color = "var(--accent)";
+    $("noMovementBanner").classList.add("hidden");
   }
 
   function speak(text) {
@@ -1188,9 +1263,12 @@
       lastCsvRequestState = { useSample: true, sample_scenario: scen, fs_hz: fsHz, rpm, blade_count: blades, drone_name: droneName };
     } else {
       const f = $("csvFileInput").files[0];
-      if (!f) { alert("Please select a .csv file or click 'Run sample'."); return; }
+      if (!f) {
+        showAppDialog({ title: "No CSV file selected", message: "Please select a .csv file or click 'Run sample' to try a built-in dataset." });
+        return;
+      }
       if (!f.name.toLowerCase().endsWith(".csv")) {
-        alert("Only .csv files are accepted.");
+        showAppDialog({ title: "Unsupported file type", message: "Only .csv telemetry files are accepted." });
         $("csvFileInput").value = "";
         return;
       }
@@ -1200,7 +1278,10 @@
 
     const res = await fetch("/api/csv/analyze", { method: "POST", body: fd });
     const data = await safeParseJson(res);
-    if (!res.ok) { alert(data.detail || "CSV analysis failed."); return; }
+    if (!res.ok) {
+      showAppDialog({ title: "CSV analysis failed", message: data.detail || "Could not analyse this CSV file. Please check the columns and try again." });
+      return;
+    }
 
     lastCsvReport = data;
     renderCsvReport(data);
@@ -1349,7 +1430,10 @@
   }
 
   async function downloadCsvPdfStateless() {
-    if (!lastCsvRequestState) { alert("Run a CSV analysis first."); return; }
+    if (!lastCsvRequestState) {
+      showAppDialog({ title: "No analysis yet", message: "Run a CSV analysis first before downloading a PDF report." });
+      return;
+    }
     const active = getEffectiveConfig();
     const fd = new FormData();
     const droneName = active.drone_name || lastCsvRequestState.drone_name || "Drone";
@@ -1375,7 +1459,7 @@
     const res = await fetch("/api/csv/report/pdf", { method: "POST", body: fd });
     if (!res.ok) {
       const err = await safeParseJson(res);
-      alert(err.detail || "Could not generate CSV PDF.");
+      showAppDialog({ title: "PDF export failed", message: err.detail || "Could not generate the CSV PDF report." });
       return;
     }
     const blob = await res.blob();
@@ -1409,7 +1493,7 @@
     });
     if (!res.ok) {
       const err = await safeParseJson(res);
-      alert(err.detail || "Could not generate Live PDF.");
+      showAppDialog({ title: "PDF export failed", message: err.detail || "Could not generate the Live PDF report." });
       return;
     }
     const blob = await res.blob();
@@ -1503,6 +1587,7 @@
 
   $("btnCloseSetup").onclick = () => $("setupModal").classList.add("hidden");
   $("btnCancelSetup").onclick = () => $("setupModal").classList.add("hidden");
+  $("btnCloseAppDialog").onclick = closeAppDialog;
   $("setupFirmware").onchange = () => {
     applyValidSetupConstraints();
     drone3d.setDroneType($("setupDroneType").value || "quadcopter", $("setupOtherRotorCount").value);
@@ -1581,11 +1666,14 @@
   });
 
   $("btnCalibrate").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
+    if (!isConnected) { showNotConnectedDialog(); return; }
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/calibrate", { method: "POST" });
       const d = await safeParseJson(res);
-      if (!res.ok) { alert(d.detail || "Calibration failed."); return; }
+      if (!res.ok) {
+        showAppDialog({ title: "Calibration failed", message: d.detail || "Could not complete still calibration." });
+        return;
+      }
       setBadge($("calGyroBadge"), d.gyro.status); $("calGyroMsg").textContent = d.gyro.message;
       setBadge($("calAccelBadge"), d.accelerometer.status); $("calAccelMsg").textContent = d.accelerometer.message;
       return;
@@ -1603,26 +1691,14 @@
   };
 
   document.querySelectorAll(".dir-btn").forEach(btn => {
-    btn.onclick = () => renderGuidedPrompt(btn.dataset.dir);
+    btn.onclick = () => {
+      stopTiltCountdown();
+      renderGuidedPrompt(btn.dataset.dir);
+    };
   });
 
-  $("btnStartTiltStep").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
-    if (activeEngine === "local_ws") {
-      const res = await fetch(`/api/live/guided-tilt/start?direction=${selectedTiltDir}`, { method: "POST" });
-      if (!res.ok) { alert((await safeParseJson(res)).detail); return; }
-    } else {
-      guidedCaptureSamples = [];
-      guidedCaptureActive = true;
-      if (activeEngine === "browser_sim" && browserSim) {
-        browserSim.setMotion(`guided_${selectedTiltDir}`);
-      }
-    }
-    $("btnEvalTiltStep").disabled = false;
-    speak(TILT_INFO[selectedTiltDir].label);
-  };
-
-  $("btnEvalTiltStep").onclick = async () => {
+  async function evaluateCurrentTiltStep() {
+    stopTiltCountdown();
     let d;
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/guided-tilt/evaluate", {
@@ -1631,7 +1707,10 @@
         body: JSON.stringify({ direction: selectedTiltDir }),
       });
       d = await safeParseJson(res);
-      if (!res.ok) { alert(d.detail); return; }
+      if (!res.ok) {
+        showAppDialog({ title: "Step check failed", message: d.detail || "Could not evaluate this step." });
+        return;
+      }
     } else {
       guidedCaptureActive = false;
       const samples = guidedCaptureSamples.length >= 12 ? guidedCaptureSamples : liveHistory.slice(-60);
@@ -1640,16 +1719,85 @@
       if (activeEngine === "browser_sim" && browserSim) browserSim.setMotion("still");
     }
 
+    const noMotion = selectedTiltDir !== "hover" && (
+      d.no_movement || (d.gyro?.reason === "no_response")
+    );
+    $("noMovementBanner").classList.toggle("hidden", !noMotion);
+
     setBadge($("tiltGyroBadge"), d.gyro.status);
     $("tiltGyroMsg").textContent = d.gyro.message;
     setBadge($("tiltAccelBadge"), d.accelerometer.status);
     $("tiltAccelMsg").textContent = d.accelerometer.message;
     $("btnEvalTiltStep").disabled = true;
     upsertTiltChip(d);
+  }
+
+  async function startCurrentTiltStep() {
+    if (!isConnected) { showNotConnectedDialog(); return; }
+    stopTiltCountdown();
+    $("noMovementBanner").classList.add("hidden");
+    const info = TILT_INFO[selectedTiltDir] || TILT_INFO.front;
+    const durationS = Number(info.durationS || 2.5);
+
+    if (activeEngine === "local_ws") {
+      const res = await fetch(`/api/live/guided-tilt/start?direction=${selectedTiltDir}`, { method: "POST" });
+      if (!res.ok) {
+        const err = await safeParseJson(res);
+        showAppDialog({ title: "Could not start step", message: err.detail || "Please try again." });
+        return;
+      }
+    } else {
+      guidedCaptureSamples = [];
+      guidedCaptureActive = true;
+      if (activeEngine === "browser_sim" && browserSim) {
+        browserSim.setMotion(`guided_${selectedTiltDir}`);
+      }
+    }
+
+    $("btnEvalTiltStep").disabled = false;
+    speak(info.label);
+
+    const endMs = performance.now() + durationS * 1000;
+    const badge = $("guidedCountdownBadge");
+    badge.classList.remove("hidden");
+    badge.className = "badge badge-grey";
+    badge.textContent = `${durationS.toFixed(1)}s`;
+
+    tiltCountdownTimer = setInterval(() => {
+      const remS = Math.max(0, (endMs - performance.now()) / 1000);
+      badge.textContent = `${remS.toFixed(1)}s`;
+      if (remS <= 0) {
+        evaluateCurrentTiltStep();
+      }
+    }, 100);
+  }
+
+  $("btnStartTiltStep").onclick = startCurrentTiltStep;
+  $("btnEvalTiltStep").onclick = evaluateCurrentTiltStep;
+  $("btnRetryTiltStep").onclick = startCurrentTiltStep;
+  $("btnSkipTiltStep").onclick = () => {
+    stopTiltCountdown();
+    guidedCaptureActive = false;
+    if (activeEngine === "browser_sim" && browserSim) browserSim.setMotion("still");
+    $("noMovementBanner").classList.add("hidden");
+    $("btnEvalTiltStep").disabled = true;
+    const skipped = {
+      direction: selectedTiltDir,
+      skipped: true,
+      verdict: "Not tested",
+      gyro: { sensor: "gyro", status: "grey", reason: "unclear", message: "Not tested (skipped by user)." },
+      accelerometer: { sensor: "accelerometer", status: "grey", reason: "unclear", message: "Not tested (skipped by user)." },
+    };
+    if (liveSessionSummary) liveSessionSummary.guided_tilt_results[selectedTiltDir] = skipped;
+    setBadge($("tiltGyroBadge"), "grey", "Not tested");
+    $("tiltGyroMsg").textContent = "Step skipped by user.";
+    setBadge($("tiltAccelBadge"), "grey", "Not tested");
+    $("tiltAccelMsg").textContent = "Step skipped by user.";
+    upsertTiltChip(skipped);
   };
 
   $("btnStartAngleTest").onclick = async () => {
-    if (!isConnected) { alert("Connect to Simulator, Sample Drone, or Hardware first."); return; }
+    if (!isConnected) { showNotConnectedDialog(); return; }
     const axis = $("angleAxis").value;
     const target = Number($("angleTarget").value);
     const tol = Number($("angleTolerance").value);
@@ -1661,10 +1809,16 @@
         body: JSON.stringify({ axis, target_deg: target, tolerance_deg: tol }),
       });
       const d = await safeParseJson(res);
-      if (!res.ok) { alert(d.detail); return; }
+      if (!res.ok) {
+        showAppDialog({ title: "Angle test error", message: d.detail || "Could not start angle test." });
+        return;
+      }
     } else {
       const startSample = liveHistory[liveHistory.length - 1];
-      if (!startSample) { alert("Waiting for telemetry samples..."); return; }
+      if (!startSample) {
+        showAppDialog({ title: "Waiting for telemetry", message: "No IMU samples received yet. Please wait a moment and try again." });
+        return;
+      }
       browserAngleTracker = new window.GyroLiveEngine.AngleHoldTracker(
         axis, target, tol, 2.0, browserCalibration, startSample
       );
@@ -1680,7 +1834,10 @@
     if (activeEngine === "local_ws") {
       const res = await fetch("/api/live/angle-test/finish", { method: "POST" });
       d = await safeParseJson(res);
-      if (!res.ok) { alert(d.detail); return; }
+      if (!res.ok) {
+        showAppDialog({ title: "Angle test error", message: d.detail || "Could not finish angle test." });
+        return;
+      }
     } else if (browserAngleTracker) {
       const lastSnap = browserAngleTracker.update(browserAngleTracker.samples[browserAngleTracker.samples.length - 1]);
       const out = browserAngleTracker.evaluateOutcomes(false, lastSnap.accel_measured_deg);
@@ -1759,6 +1916,9 @@
   $("csvSpecAxis").onchange = redrawCsvCharts;
 
   initTheme();
+  if (window.TrueAxisSketchDrone) {
+    window.TrueAxisSketchDrone.mountHomeBackground($("homeSketchCanvas"));
+  }
   renderGuidedPrompt("front");
   renderBrowserHistory();
   loadSetup();

@@ -25,7 +25,7 @@ from gyrocheck.server import app, state
 
 
 def _find_node() -> str | None:
-    candidate = Path(r"C:\Users\MANISHA AS\AppData\Local\Programs\nodejs\node.exe")
+    candidate = Path.home() / "AppData" / "Local" / "Programs" / "nodejs" / "node.exe"
     if candidate.exists():
         return str(candidate)
     found = shutil.which("node.exe") or shutil.which("node")
@@ -57,11 +57,16 @@ def test_vercel_mode_stateless_and_wifi_disabled(monkeypatch: pytest.MonkeyPatch
 
     r_index = client.get("/")
     assert r_index.status_code == 200
-    assert "Drone GyroCheck AI" in r_index.text
+    assert "True Axis" in r_index.text
+    assert r_index.headers.get("x-content-type-options") == "nosniff"
+    assert r_index.headers.get("x-frame-options") == "DENY"
+    assert "serial=(self)" in r_index.headers.get("permissions-policy", "")
+    assert "content-security-policy" in r_index.headers
 
-    r_openapi = client.get("/openapi.json")
-    assert r_openapi.status_code == 200
-    assert "/api/csv/analyze" in r_openapi.json()["paths"]
+    # Public API docs disabled by default
+    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
@@ -280,6 +285,19 @@ def test_ui_template_has_clean_design_and_required_controls() -> None:
     assert "run sample" in low
     assert "not yet supported" in low
     assert "btnsafetystatus" in low
+    assert "true axis" in low
+    assert "introscreen" in low
+    assert "click to enter" in low
+    assert "hover (stay still)" in low
+    assert "forward flight" not in low
+    assert "btntopnewtest" not in low
+    assert "homesketchcanvas" in low
+    assert "sketch_drone.js" in low
+    assert "no movement detected" in low
+    assert "appdialogmodal" in low
+    assert "gyrocheck-logo.svg" in low  # favicon only; removed from topbar
+    assert 'class="brand-logo"' not in low
+    assert "drone gyrocheck ai" not in low
     assert "laboura" not in low
     assert "vercel" not in low
     assert "env:" not in low
@@ -289,11 +307,21 @@ def test_ui_template_has_clean_design_and_required_controls() -> None:
     client = TestClient(app)
     r_setup = client.get("/api/setup")
     assert r_setup.status_code == 200
-    assert r_setup.json()["setup"] is None
+    setup_json = r_setup.json()
+    assert setup_json["setup"] is None
+    # Verify ESP32 and Other appear in every major firmware board list
+    for fw_key in ("ardupilot", "px4", "betaflight", "inav", "custom_serial"):
+        assert "esp32" in setup_json["valid_matrix"][fw_key]["boards"]
+        assert "other" in setup_json["valid_matrix"][fw_key]["boards"]
 
-    # Editorial fonts & Titanium and Orange palette (no decorative blue theme)
-    assert "Fraunces" in html and "Plus+Jakarta+Sans" in html
-    assert "Fraunces" in css and "Plus Jakarta Sans" in css
+    # Zero browser alert/confirm/prompt pop-ups
+    assert "alert(" not in js
+    assert "confirm(" not in js
+    assert "prompt(" not in js
+
+    # Sora font & Titanium and Orange palette (no decorative blue theme)
+    assert "family=Sora" in html
+    assert '"Sora"' in css
     assert "setupOtherRotorCount" in html
     css_low = css.lower()
     # Day tokens

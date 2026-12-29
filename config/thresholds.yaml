@@ -1,4 +1,4 @@
-# Drone GyroCheck AI - Editable Diagnostic Configuration
+# True Axis - Editable Diagnostic Configuration
 # Edit these thresholds to adapt diagnostics for different airframes, IMU models, and mounts.
 
 validation:
@@ -114,3 +114,10 @@ live_test:
   tilt_min_rate_dps: 15.0
   tilt_cross_axis_max_ratio: 0.55
   frozen_std_epsilon: 1.0e-5
+  hover_duration_s: 5.0
+  hover_max_gyro_drift_dps: 2.0
+  hover_max_gyro_noise_dps: 2.5
+  hover_max_accel_tilt_deg: 6.0
+  forward_hold_duration_s: 3.0
+  forward_min_pitch_deg: 12.0
+  step_movement_timeout_s: 4.5

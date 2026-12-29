@@ -1,8 +1,8 @@
-# Drone GyroCheck AI
+# True Axis
 
-**Intelligent IMU Diagnostics and Vibration Monitoring System**
+**Intelligent IMU Diagnostics and Vibration Monitoring**
 
-Drone GyroCheck AI runs both **online on Vercel** (Python FastAPI + Web Serial API + browser 3D simulator & history) and **locally at http://localhost:8501** (including local USB serial & ESP32 Wi-Fi modes).
+True Axis runs both **online on Vercel** (Python FastAPI + Web Serial API + browser 3D simulator & history) and **locally at http://localhost:8501** (including local USB serial & ESP32 Wi-Fi modes).
 
 > **Disclaimer:** This tool and all generated PDF reports are diagnostic and maintenance decision-support aids only and do **not** constitute an airworthiness certificate.
 
@@ -23,7 +23,7 @@ On an online HTTPS Vercel deployment, browsers block mixed-content / raw TCP or 
 
 1. **Live Test**:
    - Read-only **Web Serial API** support for **Betaflight (MSP v1)**, **ArduPilot (MAVLink)**, **PX4 (MAVLink)**, and **Custom ESP32 (MPU6050 USB)**.
-   - Valid firmware/board/connection enforcement, firmware mismatch blocking, 3D drone orientation, still/level calibration, 6-direction guided tilt (with arrows & optional voice prompts), `±3°` 2-second angle hold test (relative yaw), separate Gyro/Accelerometer `Green`/`Red`/`Grey` diagnostics, and red disconnect alerts.
+   - Valid firmware/board/connection enforcement (including ESP32 and Other), firmware mismatch blocking, 3D drone orientation (all 12 airframes + custom rotor count for Other), still/level calibration, guided checks (**Hover (stay still)** for 5s, **Forward flight attitude** tilt-only, plus 6 directions with countdown, No movement detected Retry/Skip, arrows & optional voice prompts), `±3°` 2-second angle hold test (relative yaw), separate Gyro/Accelerometer `Green`/`Red`/`Grey` diagnostics, and red disconnect alerts.
 2. **Upload CSV**:
    - FastAPI spectral & ML analysis (`time_s, gx, gy, gz` in deg/s, `ax, ay, az` in m/s²): validation, gravity/bias conditioning, RMS/peak/crest/kurtosis, FFT, Welch PSD, spectrogram, rotor `1X`/`BPF` markers + Nyquist warnings, editable thresholds, Isolation Forest feature attribution, hand-tilt false-alarm protection, and PDF export saved by drone name and date.
 3. **Simulator**:
@@ -48,3 +48,14 @@ python app.py
 ```
 
 Open **http://localhost:8501** locally, or deploy directly to Vercel (configured via [vercel.json](vercel.json) with `app.py` as the FastAPI entrypoint and `requirements.txt` containing only the serverless runtime dependencies, keeping the bundle compact and excluding local-only `pyserial`/`pymavlink`/`pytest` packages).
+
+## Security Configuration
+
+Copy [.env.example](.env.example) to `.env` for local overrides (`.env` is gitignored):
+
+- `ENABLE_API_DOCS=0` — Swagger/ReDoc/OpenAPI docs are disabled by default.
+- `APP_DEBUG=0` — Debug mode off by default; unhandled errors return friendly messages without tracebacks or server paths.
+- `ALLOWED_ORIGINS` — Restricted CORS allowlist (no wildcard `*`).
+- `MAX_UPLOAD_BYTES` — CSV upload size limit (default 10 MB).
+- `RATE_LIMIT_PER_MIN` — Basic per-IP API rate limit (default 120 req/min).
+- Security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy: serial=(self)`, `Content-Security-Policy`) are enabled on all responses while preserving read-only Web Serial hardware access.

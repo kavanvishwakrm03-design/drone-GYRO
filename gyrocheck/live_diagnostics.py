@@ -385,7 +385,10 @@ class AngleHoldTracker:
             self.gyro_rel_deg = wrap_angle_180(self.gyro_rel_deg + float(g_cal[2]) * dt)
             self.last_accel_deg = None
 
-        g_err = abs(self.gyro_rel_deg - self.target_deg)
+        if self.axis in ("roll", "yaw"):
+            g_err = abs(wrap_angle_180(self.gyro_rel_deg - self.target_deg))
+        else:
+            g_err = abs(self.gyro_rel_deg - self.target_deg)
         if g_err <= self.tolerance_deg:
             self.gyro_hold_elapsed_s += dt
             if self.gyro_hold_elapsed_s >= self.hold_seconds:
@@ -394,7 +397,11 @@ class AngleHoldTracker:
             self.gyro_hold_elapsed_s = 0.0
 
         if self.axis in ("roll", "pitch") and self.last_accel_deg is not None:
-            a_err = abs(self.last_accel_deg - self.target_deg)
+            a_err = (
+                abs(wrap_angle_180(self.last_accel_deg - self.target_deg))
+                if self.axis == "roll"
+                else abs(self.last_accel_deg - self.target_deg)
+            )
             if a_err <= self.tolerance_deg:
                 self.accel_hold_elapsed_s += dt
                 if self.accel_hold_elapsed_s >= self.hold_seconds:

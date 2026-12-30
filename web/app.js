@@ -611,7 +611,11 @@
     container.querySelectorAll("[data-select-profile]").forEach(btn => {
       btn.onclick = () => {
         const found = profiles.find(p => p.profile_id === btn.dataset.selectProfile);
-        if (found) applyProfileToApp(found);
+        if (found) {
+          const changed = found.profile_id !== activeProfileId;
+          applyProfileToApp(found);
+          if (changed) resetAllTestResultsKeepProfile();
+        }
       };
     });
   }
@@ -1720,6 +1724,7 @@
   $("simMotionSelect").onchange = pushSimControl;
   $("simFaultSelect").onchange = pushSimControl;
   $("simArmSelect").onchange = pushSimControl;
+  $("simFwOverride").onchange = syncSimMetadataToSummary;
   ["simPoseRoll", "simPosePitch", "simPoseYaw"].forEach(id => {
     const applyPose = () => {
       $("simMotionSelect").value = "manual_pose";

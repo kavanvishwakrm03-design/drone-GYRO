@@ -517,7 +517,10 @@
         this.lastAccelDeg = null;
       }
 
-      if (Math.abs(this.gyroRelDeg - this.targetDeg) <= this.toleranceDeg) {
+      const gErr = (this.axis === "roll" || this.axis === "yaw")
+        ? Math.abs(wrap180(this.gyroRelDeg - this.targetDeg))
+        : Math.abs(this.gyroRelDeg - this.targetDeg);
+      if (gErr <= this.toleranceDeg) {
         this.gyroHoldS += dt;
         if (this.gyroHoldS >= this.holdSeconds) this.gyroPassed = true;
       } else {
@@ -530,7 +533,10 @@
         else this.accelHoldS = 0;
         if (this.gyroPassed && this.accelHoldS >= this.holdSeconds * 0.8) this.accelPassed = true;
       } else if (this.lastAccelDeg !== null) {
-        if (Math.abs(this.lastAccelDeg - this.targetDeg) <= this.toleranceDeg) {
+        const aErr = this.axis === "roll"
+          ? Math.abs(wrap180(this.lastAccelDeg - this.targetDeg))
+          : Math.abs(this.lastAccelDeg - this.targetDeg);
+        if (aErr <= this.toleranceDeg) {
           this.accelHoldS += dt;
           if (this.accelHoldS >= this.holdSeconds) this.accelPassed = true;
         } else {
@@ -540,9 +546,8 @@
 
       // Lock verdict automatically once hold completes:
       // - PASS immediately when held continuously within tolerance for holdSeconds
-      // - FAIL immediately at holdSeconds if currently outside tolerance (e.g. Gyro Drift)
+      // - FAIL immediately at holdSeconds if currently outside tolerance
       // - Hard cap at holdSeconds + 2.0s if never stabilized
-      const gErr = Math.abs(this.gyroRelDeg - this.targetDeg);
       if (this.gyroPassed || (this.elapsedS >= this.holdSeconds && gErr > this.toleranceDeg) || this.elapsedS >= this.holdSeconds + 2.0) {
         this.completed = true;
         this.capturedAt = new Date().toLocaleTimeString();

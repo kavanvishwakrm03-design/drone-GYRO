@@ -484,11 +484,12 @@ def _build_unified_pdf(
     # 1. DRONE DETAILS
     _section_heading(pdf, "1. Drone Details (Profile & Hardware Setup)")
     pdf.set_font("Helvetica", "", 9)
+    run_type = "CSV Spectral" if csv_report is not None else "Live IMU"
     detail_rows = [
         f"Company: {company_name}  |  Drone Name: {d_name}  |  Airframe Type: {drone_type_display}",
         f"Firmware: {firmware}  |  Board: {board}  |  Connection: {connection}  |  Baud Rate: {baudrate}",
         f"Controller Arm State: {arm_state}  |  Safety Confirmation Status: {safety_status}  |  Mode: {summary.get('safety_mode', 'READ-ONLY')}",
-        f"Injected Sensor Fault: {injected_fault}  |  Mismatch: {mismatch_label}",
+        f"Test Run Type: {run_type}  |  Injected Sensor Fault: {injected_fault}  |  Mismatch: {mismatch_label}",
     ]
     for line in detail_rows:
         _write_wrapped_flow(pdf, line, line_h=4.6, after_pad=0.3)
@@ -692,8 +693,10 @@ def _build_unified_pdf(
             for cause in csv_report.likely_causes[:4]:
                 pdf.multi_cell(186, 4.2, _safe_pdf_text(f"* {cause.cause} ({cause.likelihood_pct:.1f}%): {cause.summary}"))
 
-        # Per-axis metrics table
+        # Per-axis metrics table (protected with page-break check)
+        _ensure_space(pdf, 5.5 + 5.0 * len(AXIS_COLUMNS) + 4.0)
         pdf.ln(1.5)
+        pdf.set_x(12.0)
         col_widths = [18, 22, 24, 24, 24, 24, 24, 26]
         headers = ["Axis", "Raw Mean", "RMS", "Peak", "Crest", "Kurtosis", "Flatness", "Dom Hz"]
         pdf.set_font("Helvetica", "B", 8.2)

@@ -239,6 +239,75 @@ def test_tc04_gyro_drift_bugs_regression() -> None:
     assert len(pdf_bytes) > 2000
 
 
+def test_global_angle_hold_shortest_arc_and_cross_sample_pdfs() -> None:
+    """Global checks: ±180° shortest-arc tolerance, baseline/fault/mismatch metadata, and long CSV+Live PDF."""
+    from gyrocheck.pipeline import analyze_imu_dataframe
+    from gyrocheck.reporting import generate_live_pdf_report, generate_pdf_report
+    from gyrocheck.sample_data import generate_sample_data
+
+    cfg = load_config()
+    cal = CalibrationState(calibrated=True)
+
+    # 1. Shortest-arc wraparound near ±180°: target=+179°, rotate to -179° (error=2° <= 3° tolerance => PASS)
+    start = CanonicalIMUSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -9.80665, 0.0, 0.0, 0.0)
+    tracker = AngleHoldTracker("yaw", target_deg=179.0, tolerance_deg=3.0, hold_seconds=2.0, calibration=cal, start_sample=start, config=cfg)
+    snap = None
+    for k in range(1, 120):
+        t = k * 0.02
+        # Rotate +181 deg in 0.2s (wraps to -179 deg), then hold steady
+        gz = (181.0 / 0.2) if t <= 0.2 else 0.05 * math.sin(k)
+        snap = tracker.update(
+            CanonicalIMUSample(t, 0.02 * math.sin(k), 0.02 * math.cos(k), gz, 0.02 * math.sin(k), 0.02 * math.cos(k), -9.80665, 0.0, 0.0, 0.0)
+        )
+    assert snap is not None
+    assert snap["gyro_passed"] is True
+    assert snap["gyro_outcome"]["status"] == "green"
+    assert snap["accel_measured_deg"] is None
+
+    # 2. Frozen fault + Mismatch=On + Armed metadata renders cleanly in Live PDF
+    frozen_pdf = generate_live_pdf_report(
+        {
+            "drone_name": "safety-check-unit",
+            "firmware": "px4",
+            "board": "stm32_h7",
+            "connection": "usb",
+            "arm_state": "armed",
+            "safety_status": "red",
+            "injected_fault": "Frozen Output",
+            "mismatch_enabled": True,
+            "guided_tilt_results": {},
+            "angle_test_results": [],
+        },
+        samples=[],
+    )
+    assert frozen_pdf.startswith(b"%PDF-")
+
+    # 3. Long unified PDF (all 7 guided tilts + populated CSV spectral charts) paginates cleanly
+    sample = generate_sample_data("healthy", fs_hz=1000.0, duration_s=4.0, rpm=6000.0, blade_count=3)
+    val, report = analyze_imu_dataframe(sample.df, rpm=6000.0, blade_count=3, config=cfg)
+    assert val.is_valid and report is not None
+    full_pdf = generate_pdf_report(
+        report,
+        dataset_label="Healthy Hover",
+        drone_name="baseline-quad",
+        live_summary={
+            "drone_name": "baseline-quad",
+            "arm_state": "disarmed",
+            "injected_fault": "None",
+            "mismatch_enabled": False,
+            "guided_tilt_results": {
+                k: {
+                    "gyro": {"status": "green", "message": f"{k} gyro passed cleanly"},
+                    "accelerometer": {"status": "green", "message": f"{k} accel passed cleanly"},
+                }
+                for k in ("hover", "front", "back", "left", "right", "cw", "ccw")
+            },
+        },
+    )
+    assert full_pdf.startswith(b"%PDF-")
+    assert len(full_pdf) > 20000
+
+
 def test_motorized_rig_stub_is_readonly_and_disarmed() -> None:
     rig = MotorizedRigStatus()
     assert rig.available is False

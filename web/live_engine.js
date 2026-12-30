@@ -33,6 +33,13 @@
     return ((((deg + 180.0) % 360.0) + 360.0) % 360.0) - 180.0;
   }
 
+  function foldPitch90(deg) {
+    const w = wrap180(deg);
+    if (w > 90.0) return 180.0 - w;
+    if (w < -90.0) return -180.0 - w;
+    return w;
+  }
+
   function accelToTiltDeg(ax, ay, az) {
     const denomR = (Math.abs(az) > 1e-6 || Math.abs(ay) > 1e-6) ? -az : 1.0;
     const roll = Math.atan2(-ay, denomR) * RAD_TO_DEG;
@@ -128,6 +135,13 @@
       if (faultMode !== "drift") this.driftAccum = [0, 0, 0];
     }
 
+    resetOrientation() {
+      this.roll = 0;
+      this.pitch = 0;
+      this.yaw = 0;
+      this.driftAccum = [0, 0, 0];
+    }
+
     setArmMode(armMode) {
       this.armMode = armMode || "disarmed";
     }
@@ -194,9 +208,13 @@
         this.driftAccum[1] += bias[1] * dt;
         this.driftAccum[2] += bias[2] * dt;
         gx += bias[0]; gy += bias[1]; gz += bias[2];
-        rOut += this.driftAccum[0];
-        pOut += this.driftAccum[1];
+        rOut = wrap180(rOut + this.driftAccum[0]);
+        pOut = foldPitch90(pOut + this.driftAccum[1]);
         yOut = wrap180(yOut + this.driftAccum[2]);
+      } else {
+        rOut = wrap180(rOut);
+        pOut = foldPitch90(pOut);
+        yOut = wrap180(yOut);
       }
 
       const sample = {
@@ -459,45 +477,51 @@
       this.calibration = calibration || { gyro_bias_dps: [0, 0, 0], accel_offset_deg: [0, 0] };
       this.cfg = { ...DEFAULT_LIVE_CFG, ...(cfg || {}) };
 
+      this.startTimeS = startSample.time_s;
       this.lastTimeS = startSample.time_s;
       this.startYawDeg = startSample.yaw_deg;
       this.gyroRelDeg = 0;
+      this.lastAccelDeg = this.axis === "yaw" ? null : 0;
+      this.elapsedS = 0;
       this.gyroHoldS = 0;
       this.accelHoldS = 0;
       this.gyroPassed = false;
       this.accelPassed = false;
+      this.completed = false;
+      this.capturedAt = null;
       this.samples = [startSample];
     }
 
     update(sample) {
+      if (this.completed) return this.snapshot();
+
       this.samples.push(sample);
       const dt = Math.max(0.001, Math.min(0.2, sample.time_s - this.lastTimeS));
       this.lastTimeS = sample.time_s;
+      this.elapsedS = Math.max(0, sample.time_s - this.startTimeS);
+
       const bias = this.calibration.gyro_bias_dps || [0, 0, 0];
       const aOff = this.calibration.accel_offset_deg || [0, 0];
       const tilt = accelToTiltDeg(sample.ax, sample.ay, sample.az);
 
-      let accelVal = 0;
+      // Separate sensor estimates: pure integrated calibrated gyro rate vs gravity-vector accel
       if (this.axis === "roll") {
-        this.gyroRelDeg = sample.has_attitude ? sample.roll_deg : (this.gyroRelDeg + (sample.gx - bias[0]) * dt);
-        accelVal = tilt.roll - aOff[0];
+        this.gyroRelDeg = wrap180(this.gyroRelDeg + (sample.gx - bias[0]) * dt);
+        this.lastAccelDeg = wrap180(tilt.roll - aOff[0]);
       } else if (this.axis === "pitch") {
-        this.gyroRelDeg = sample.has_attitude ? sample.pitch_deg : (this.gyroRelDeg + (sample.gy - bias[1]) * dt);
-        accelVal = tilt.pitch - aOff[1];
+        this.gyroRelDeg = foldPitch90(this.gyroRelDeg + (sample.gy - bias[1]) * dt);
+        this.lastAccelDeg = foldPitch90(tilt.pitch - aOff[1]);
       } else {
-        this.gyroRelDeg = sample.has_attitude
-          ? wrap180(sample.yaw_deg - this.startYawDeg)
-          : wrap180(this.gyroRelDeg + (sample.gz - bias[2]) * dt);
-        accelVal = this.gyroRelDeg;
+        // Yaw from integrated gyro rate only; 3-axis accelerometer cannot observe absolute Yaw
+        this.gyroRelDeg = wrap180(this.gyroRelDeg + (sample.gz - bias[2]) * dt);
+        this.lastAccelDeg = null;
       }
 
-      if (!this.gyroPassed) {
-        if (Math.abs(this.gyroRelDeg - this.targetDeg) <= this.toleranceDeg) {
-          this.gyroHoldS += dt;
-          if (this.gyroHoldS >= this.holdSeconds) this.gyroPassed = true;
-        } else {
-          this.gyroHoldS = 0;
-        }
+      if (Math.abs(this.gyroRelDeg - this.targetDeg) <= this.toleranceDeg) {
+        this.gyroHoldS += dt;
+        if (this.gyroHoldS >= this.holdSeconds) this.gyroPassed = true;
+      } else {
+        this.gyroHoldS = 0;
       }
 
       if (this.axis === "yaw") {
@@ -505,8 +529,8 @@
         if (Math.abs(aMag - GRAVITY) <= this.cfg.still_gravity_error_max_mps2 * 1.5) this.accelHoldS += dt;
         else this.accelHoldS = 0;
         if (this.gyroPassed && this.accelHoldS >= this.holdSeconds * 0.8) this.accelPassed = true;
-      } else if (!this.accelPassed) {
-        if (Math.abs(accelVal - this.targetDeg) <= this.toleranceDeg) {
+      } else if (this.lastAccelDeg !== null) {
+        if (Math.abs(this.lastAccelDeg - this.targetDeg) <= this.toleranceDeg) {
           this.accelHoldS += dt;
           if (this.accelHoldS >= this.holdSeconds) this.accelPassed = true;
         } else {
@@ -514,14 +538,32 @@
         }
       }
 
-      const outcomes = this.evaluateOutcomes(true, accelVal);
+      // Lock verdict automatically once hold completes:
+      // - PASS immediately when held continuously within tolerance for holdSeconds
+      // - FAIL immediately at holdSeconds if currently outside tolerance (e.g. Gyro Drift)
+      // - Hard cap at holdSeconds + 2.0s if never stabilized
+      const gErr = Math.abs(this.gyroRelDeg - this.targetDeg);
+      if (this.gyroPassed || (this.elapsedS >= this.holdSeconds && gErr > this.toleranceDeg) || this.elapsedS >= this.holdSeconds + 2.0) {
+        this.completed = true;
+        this.capturedAt = new Date().toLocaleTimeString();
+      }
+
+      return this.snapshot();
+    }
+
+    snapshot() {
+      const outcomes = this.evaluateOutcomes(!this.completed, this.lastAccelDeg);
       return {
         axis: this.axis,
         target_deg: this.targetDeg,
         tolerance_deg: this.toleranceDeg,
         hold_seconds: this.holdSeconds,
+        elapsed_s: Number(this.elapsedS.toFixed(2)),
+        completed: this.completed,
+        captured_at: this.capturedAt,
         gyro_measured_deg: Number(this.gyroRelDeg.toFixed(2)),
-        accel_measured_deg: Number(accelVal.toFixed(2)),
+        accel_measured_deg: this.lastAccelDeg !== null ? Number(this.lastAccelDeg.toFixed(2)) : null,
+        accel_observable: this.axis !== "yaw",
         gyro_hold_s: Number(this.gyroHoldS.toFixed(2)),
         accel_hold_s: Number(this.accelHoldS.toFixed(2)),
         gyro_passed: this.gyroPassed,
@@ -544,44 +586,46 @@
         std(this.samples.map((s) => s.az))
       ) < eps;
 
+      const finished = (!inProgress) || this.completed;
+
       let gOut;
-      if (gFrozen) gOut = { sensor: "gyro", status: "red", reason: "frozen", message: "Gyroscope frozen during angle test." };
+      if (gFrozen) gOut = { sensor: "gyro", status: "red", reason: "frozen", message: "FAIL: Gyroscope frozen during angle test." };
       else if (this.gyroPassed) gOut = { sensor: "gyro", status: "green", reason: "none", message: `PASS: Held ${this.axis} within ${this.targetDeg}° ± ${this.toleranceDeg}° for ${this.holdSeconds}s.` };
-      else if (!inProgress) {
+      else if (finished) {
         if (Math.abs(this.gyroRelDeg) < 2.0 && Math.abs(this.targetDeg) >= 5.0) {
-          gOut = { sensor: "gyro", status: "red", reason: "no_response", message: `No response toward ${this.targetDeg}°.` };
+          gOut = { sensor: "gyro", status: "red", reason: "no_response", message: `FAIL: No response toward ${this.targetDeg}°. (measured ${this.gyroRelDeg.toFixed(2)}°)` };
         } else if (this.targetDeg !== 0 && this.gyroRelDeg * this.targetDeg < -Math.abs(this.targetDeg) * 0.3) {
-          gOut = { sensor: "gyro", status: "red", reason: "wrong_direction", message: `Moved opposite (${this.gyroRelDeg.toFixed(1)}° vs ${this.targetDeg}°).` };
+          gOut = { sensor: "gyro", status: "red", reason: "wrong_direction", message: `FAIL: Moved opposite (${this.gyroRelDeg.toFixed(2)}° vs ${this.targetDeg}°).` };
         } else {
-          gOut = { sensor: "gyro", status: "grey", reason: "unclear", message: `Did not hold ±${this.toleranceDeg}° for ${this.holdSeconds}s (at ${this.gyroRelDeg.toFixed(1)}°); retry.` };
+          gOut = { sensor: "gyro", status: "red", reason: "drift", message: `FAIL: Outside ±${this.toleranceDeg}° tolerance after ${this.holdSeconds}s (measured ${this.gyroRelDeg.toFixed(2)}°).` };
         }
       } else {
-        gOut = { sensor: "gyro", status: "grey", reason: "unclear", message: `Hold ${this.axis} at ${this.targetDeg}° ± ${this.toleranceDeg}° (${this.gyroHoldS.toFixed(1)}/${this.holdSeconds.toFixed(1)}s).` };
+        gOut = { sensor: "gyro", status: "grey", reason: "unclear", message: `INCOMPLETE: Hold ${this.axis} at ${this.targetDeg}° ± ${this.toleranceDeg}° (${this.elapsedS.toFixed(1)}/${this.holdSeconds.toFixed(1)}s).` };
       }
 
       const lastS = this.samples[this.samples.length - 1];
       const aOff = this.calibration.accel_offset_deg || [0, 0];
       const tNow = accelToTiltDeg(lastS.ax, lastS.ay, lastS.az);
-      const aMeas = lastAccelVal !== null ? lastAccelVal : (this.axis === "roll" ? tNow.roll - aOff[0] : tNow.pitch - aOff[1]);
+      const aMeas = this.axis === "yaw"
+        ? null
+        : (lastAccelVal !== null ? lastAccelVal : (this.axis === "roll" ? tNow.roll - aOff[0] : tNow.pitch - aOff[1]));
 
       let aOut;
-      if (aFrozen) aOut = { sensor: "accelerometer", status: "red", reason: "frozen", message: "Accelerometer frozen during angle test." };
+      if (aFrozen) aOut = { sensor: "accelerometer", status: "red", reason: "frozen", message: "FAIL: Accelerometer frozen during angle test." };
       else if (this.axis === "yaw") {
-        aOut = this.accelPassed
-          ? { sensor: "accelerometer", status: "green", reason: "none", message: "PASS: Gravity stability verified during yaw hold." }
-          : { sensor: "accelerometer", status: "grey", reason: "unclear", message: "Monitoring gravity stability during yaw test." };
+        aOut = { sensor: "accelerometer", status: "grey", reason: "none", message: "N/A (not observable on 3-axis accel)" };
       } else if (this.accelPassed) {
         aOut = { sensor: "accelerometer", status: "green", reason: "none", message: `PASS: Accel tilt held within ${this.targetDeg}° ± ${this.toleranceDeg}° for ${this.holdSeconds}s.` };
-      } else if (!inProgress) {
+      } else if (finished) {
         if (Math.abs(aMeas) < 2.0 && Math.abs(this.targetDeg) >= 5.0) {
-          aOut = { sensor: "accelerometer", status: "red", reason: "no_response", message: `Accelerometer showed no tilt toward ${this.targetDeg}°.` };
+          aOut = { sensor: "accelerometer", status: "red", reason: "no_response", message: `FAIL: Accelerometer showed no tilt toward ${this.targetDeg}°. (measured ${aMeas.toFixed(2)}°)` };
         } else if (this.targetDeg !== 0 && aMeas * this.targetDeg < -Math.abs(this.targetDeg) * 0.3) {
-          aOut = { sensor: "accelerometer", status: "red", reason: "wrong_direction", message: `Accelerometer tilt opposite (${aMeas.toFixed(1)}° vs ${this.targetDeg}°).` };
+          aOut = { sensor: "accelerometer", status: "red", reason: "wrong_direction", message: `FAIL: Accelerometer tilt opposite (${aMeas.toFixed(2)}° vs ${this.targetDeg}°).` };
         } else {
-          aOut = { sensor: "accelerometer", status: "grey", reason: "unclear", message: `Accel tilt did not hold ${this.holdSeconds}s (${aMeas.toFixed(1)}°); retry.` };
+          aOut = { sensor: "accelerometer", status: "red", reason: "drift", message: `FAIL: Accel tilt outside ±${this.toleranceDeg}° after ${this.holdSeconds}s (measured ${aMeas.toFixed(2)}°).` };
         }
       } else {
-        aOut = { sensor: "accelerometer", status: "grey", reason: "unclear", message: `Accel hold ${this.accelHoldS.toFixed(1)}/${this.holdSeconds.toFixed(1)}s (${aMeas.toFixed(1)}°).` };
+        aOut = { sensor: "accelerometer", status: "grey", reason: "unclear", message: `INCOMPLETE: Accel hold ${this.elapsedS.toFixed(1)}/${this.holdSeconds.toFixed(1)}s (${aMeas.toFixed(2)}°).` };
       }
 
       return { gyro: gOut, accelerometer: aOut };
@@ -593,6 +637,8 @@
     evaluateCalibration,
     evaluateGuidedTilt,
     AngleHoldTracker,
+    wrap180,
+    foldPitch90,
     DEFAULT_LIVE_CFG,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = exported;

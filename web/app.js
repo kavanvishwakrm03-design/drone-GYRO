@@ -331,8 +331,26 @@
     }
   }
 
+  function getFaultAndMismatchMeta() {
+    const fSel = $("simFaultSelect");
+    const fwSel = $("simFwOverride");
+    const fOpt = fSel && fSel.selectedIndex >= 0 ? fSel.options[fSel.selectedIndex] : null;
+    const fVal = fSel ? fSel.value : "none";
+    const faultLabel = fVal === "none" ? "None" : (fOpt ? fOpt.textContent.trim() : fVal);
+    const mismatchEnabled = Boolean(fwSel && fwSel.value);
+    return { injected_fault: faultLabel, mismatch_enabled: mismatchEnabled };
+  }
+
+  function syncSimMetadataToSummary() {
+    if (!liveSessionSummary) return;
+    const meta = getFaultAndMismatchMeta();
+    liveSessionSummary.injected_fault = meta.injected_fault;
+    liveSessionSummary.mismatch_enabled = meta.mismatch_enabled;
+  }
+
   function createEmptyLiveSummary(setup) {
     const cfg = setup || getEffectiveConfig();
+    const meta = getFaultAndMismatchMeta();
     return {
       company_name: cfg.company_name || "",
       drone_name: isSampleRun ? `SAMPLE - ${cfg.drone_name || "Sample-Quad"}` : (cfg.drone_name || "Drone"),
@@ -345,6 +363,8 @@
       arm_state: currentArmState,
       safety_status: getSafetyColor(),
       sample_mode: isSampleRun,
+      injected_fault: meta.injected_fault,
+      mismatch_enabled: meta.mismatch_enabled,
       safety_mode: "READ-ONLY (Arming & Motor Control Disabled)",
       calibration_gyro: null,
       calibration_accel: null,
@@ -843,35 +863,74 @@
       syncSafetyStatusUI();
     }
 
-    drone3d.setAttitude(s.roll_deg, s.pitch_deg, s.yaw_deg);
-    $("valRoll").textContent = `${s.roll_deg.toFixed(1)}°`;
-    $("valPitch").textContent = `${s.pitch_deg.toFixed(1)}°`;
-    $("valYaw").textContent = `${s.yaw_deg.toFixed(1)}°`;
+    const wrap180 = window.GyroLiveEngine?.wrap180 || ((d) => ((((d + 180) % 360) + 360) % 360) - 180);
+    const foldPitch90 = window.GyroLiveEngine?.foldPitch90 || ((d) => {
+      const w = wrap180(d);
+      return w > 90 ? 180 - w : (w < -90 ? -180 - w : w);
+    });
+    const rNorm = wrap180(Number(s.roll_deg) || 0);
+    const pNorm = foldPitch90(Number(s.pitch_deg) || 0);
+    const yNorm = wrap180(Number(s.yaw_deg) || 0);
+    const normSample = { ...s, roll_deg: rNorm, pitch_deg: pNorm, yaw_deg: yNorm };
+
+    drone3d.setAttitude(rNorm, pNorm, yNorm);
+    $("valRoll").textContent = `${rNorm.toFixed(1)}°`;
+    $("valPitch").textContent = `${pNorm.toFixed(1)}°`;
+    $("valYaw").textContent = `${yNorm.toFixed(1)}°`;
     $("valGyro").textContent = `${s.gx.toFixed(1)}, ${s.gy.toFixed(1)}, ${s.gz.toFixed(1)}`;
     $("valAccel").textContent = `${s.ax.toFixed(2)}, ${s.ay.toFixed(2)}, ${s.az.toFixed(2)}`;
 
-    liveHistory.push(s);
+    liveHistory.push(normSample);
     if (liveHistory.length > 400) liveHistory.shift();
     window.GyroCharts.drawLiveSparkline($("liveSparkCanvas"), liveHistory.slice(-180));
 
-    if (guidedCaptureActive) guidedCaptureSamples.push(s);
+    if (guidedCaptureActive) guidedCaptureSamples.push(normSample);
 
-    if (browserAngleTracker && (activeEngine === "browser_sim" || activeEngine === "webserial")) {
-      const at = browserAngleTracker.update(s);
+    if (browserAngleTracker && !browserAngleTracker.completed && (activeEngine === "browser_sim" || activeEngine === "webserial")) {
+      const at = browserAngleTracker.update(normSample);
       updateAngleHoldUI(at);
+      if (at.completed) {
+        lockCompletedAngleResult(at);
+      }
     }
   }
 
+  function lockCompletedAngleResult(at) {
+    if (!liveSessionSummary) return;
+    const locked = {
+      axis: at.axis,
+      target_deg: at.target_deg,
+      tolerance_deg: at.tolerance_deg,
+      hold_seconds: at.hold_seconds,
+      captured_at: at.captured_at || new Date().toLocaleTimeString(),
+      gyro_measured_deg: at.gyro_measured_deg,
+      accel_measured_deg: at.accel_measured_deg,
+      accel_observable: at.accel_observable !== false && at.axis !== "yaw",
+      gyro_outcome: at.gyro_outcome,
+      accel_outcome: at.accel_outcome,
+    };
+    liveSessionSummary.angle_test_results.push(locked);
+    $("btnFinishAngleTest").disabled = true;
+  }
+
   function updateAngleHoldUI(at) {
-    const pct = Math.min(100, (at.gyro_hold_s / at.hold_seconds) * 100);
+    const progS = at.completed ? at.hold_seconds : (at.elapsed_s !== undefined ? at.elapsed_s : at.gyro_hold_s);
+    const pct = Math.min(100, (progS / at.hold_seconds) * 100);
     $("angleHoldBar").style.width = `${pct}%`;
-    $("angleMeasuredLive").textContent = `Gyro: ${at.gyro_measured_deg}° | Accel: ${at.accel_measured_deg}°`;
-    $("angleHoldStatus").textContent = at.gyro_passed
-      ? "HOLD TARGET REACHED! Press Finish / Check to save."
-      : `Hold ${at.axis} at ${at.target_deg}° ± ${at.tolerance_deg}° (${at.gyro_hold_s.toFixed(1)}/${at.hold_seconds.toFixed(1)}s)`;
+    const accelLbl = (at.axis === "yaw" || at.accel_measured_deg === null || at.accel_measured_deg === undefined)
+      ? "N/A"
+      : `${at.accel_measured_deg}°`;
+    $("angleMeasuredLive").textContent = `Gyro: ${at.gyro_measured_deg}° | Accel: ${accelLbl}`;
+    if (at.completed) {
+      $("angleHoldStatus").textContent = at.gyro_passed
+        ? `COMPLETE (${at.hold_seconds.toFixed(1)} / ${at.hold_seconds.toFixed(1)}s) — PASS`
+        : `COMPLETE (${at.hold_seconds.toFixed(1)} / ${at.hold_seconds.toFixed(1)}s) — FAIL`;
+    } else {
+      $("angleHoldStatus").textContent = `Hold ${at.axis} at ${at.target_deg}° ± ${at.tolerance_deg}° (${progS.toFixed(1)} / ${at.hold_seconds.toFixed(1)}s)`;
+    }
     setBadge($("angleGyroBadge"), at.gyro_outcome.status);
     $("angleGyroMsg").textContent = at.gyro_outcome.message;
-    setBadge($("angleAccelBadge"), at.accel_outcome.status);
+    setBadge($("angleAccelBadge"), at.accel_outcome.status, at.axis === "yaw" ? "N/A" : undefined);
     $("angleAccelMsg").textContent = at.accel_outcome.message;
   }
 
@@ -1218,6 +1277,7 @@
     browserSim.setArmMode(armMode);
     currentArmState = armMode;
     syncSafetyStatusUI();
+    syncSimMetadataToSummary();
   }
 
   function renderGuidedPrompt(dir) {
@@ -1475,7 +1535,11 @@
       return;
     }
     const profile = getActiveProfile() || getEffectiveConfig();
+    syncSimMetadataToSummary();
     const summary = summaryObj || liveSessionSummary || createEmptyLiveSummary(profile);
+    const meta = getFaultAndMismatchMeta();
+    summary.injected_fault = summary.injected_fault || meta.injected_fault;
+    if (summary.mismatch_enabled === undefined) summary.mismatch_enabled = meta.mismatch_enabled;
     const droneName = summary.drone_name || profile.drone_name || "Drone";
     const snap = drone3dPngOverride !== undefined ? drone3dPngOverride : capture3dSnapshotSafely();
 
@@ -1684,6 +1748,14 @@
     browserCalibration = cal;
     liveSessionSummary.calibration_gyro = cal.gyro;
     liveSessionSummary.calibration_accel = cal.accelerometer;
+    // Reset simulator orientation to 0.0 deg on calibration completion
+    if (activeEngine === "browser_sim" && browserSim && typeof browserSim.resetOrientation === "function") {
+      browserSim.resetOrientation();
+      drone3d.setAttitude(0, 0, 0);
+      $("valRoll").textContent = "0.0°";
+      $("valPitch").textContent = "0.0°";
+      $("valYaw").textContent = "0.0°";
+    }
     setBadge($("calGyroBadge"), cal.gyro.status);
     $("calGyroMsg").textContent = cal.gyro.message;
     setBadge($("calAccelBadge"), cal.accelerometer.status);
@@ -1839,17 +1911,26 @@
         return;
       }
     } else if (browserAngleTracker) {
-      const lastSnap = browserAngleTracker.update(browserAngleTracker.samples[browserAngleTracker.samples.length - 1]);
+      if (browserAngleTracker.completed) {
+        updateAngleHoldUI(browserAngleTracker.snapshot());
+        $("btnFinishAngleTest").disabled = true;
+        return;
+      }
+      const lastSnap = browserAngleTracker.snapshot();
       const out = browserAngleTracker.evaluateOutcomes(false, lastSnap.accel_measured_deg);
       d = {
         axis: browserAngleTracker.axis,
         target_deg: browserAngleTracker.targetDeg,
         tolerance_deg: browserAngleTracker.toleranceDeg,
+        hold_seconds: browserAngleTracker.holdSeconds,
+        captured_at: new Date().toLocaleTimeString(),
         gyro_measured_deg: Number(browserAngleTracker.gyroRelDeg.toFixed(2)),
         accel_measured_deg: lastSnap.accel_measured_deg,
+        accel_observable: browserAngleTracker.axis !== "yaw",
         gyro_outcome: out.gyro,
         accel_outcome: out.accelerometer,
       };
+      browserAngleTracker.completed = true;
       liveSessionSummary.angle_test_results.push(d);
       browserAngleTracker = null;
     } else {
@@ -1858,7 +1939,7 @@
     $("btnFinishAngleTest").disabled = true;
     setBadge($("angleGyroBadge"), d.gyro_outcome.status);
     $("angleGyroMsg").textContent = d.gyro_outcome.message;
-    setBadge($("angleAccelBadge"), d.accel_outcome.status);
+    setBadge($("angleAccelBadge"), d.accel_outcome.status, d.axis === "yaw" ? "N/A" : undefined);
     $("angleAccelMsg").textContent = d.accel_outcome.message;
   };
 

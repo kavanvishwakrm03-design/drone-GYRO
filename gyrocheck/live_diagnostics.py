@@ -346,57 +346,63 @@ class AngleHoldTracker:
         self.start_time_s = start_sample.time_s
         self.last_time_s = start_sample.time_s
         self.start_yaw_deg = start_sample.yaw_deg
+        r0, p0 = accel_to_tilt_deg(start_sample.ax, start_sample.ay, start_sample.az)
+        self.start_roll_deg = start_sample.roll_deg if start_sample.has_attitude else r0
+        self.start_pitch_deg = start_sample.pitch_deg if start_sample.has_attitude else p0
 
-        # Relative gyro angle estimate anchored at start
+        # Separate sensor estimates: pure integrated calibrated gyro rate vs gravity-vector accel
         self.gyro_rel_deg = 0.0
+        self.last_accel_deg: float | None = 0.0 if self.axis in ("roll", "pitch") else None
+        self.elapsed_s = 0.0
         self.gyro_hold_elapsed_s = 0.0
         self.accel_hold_elapsed_s = 0.0
         self.gyro_passed = False
         self.accel_passed = False
+        self.completed = False
         self.samples: list[CanonicalIMUSample] = [start_sample]
 
     def update(self, sample: CanonicalIMUSample) -> dict[str, Any]:
+        if self.completed:
+            return self._snapshot()
+
         self.samples.append(sample)
         dt = max(0.001, min(0.2, sample.time_s - self.last_time_s))
         self.last_time_s = sample.time_s
+        self.elapsed_s = max(0.0, sample.time_s - self.start_time_s)
 
         g_cal = np.array([sample.gx, sample.gy, sample.gz]) - self.calibration.gyro_bias_dps
         if self.axis == "roll":
-            self.gyro_rel_deg = sample.roll_deg if sample.has_attitude else (self.gyro_rel_deg + float(g_cal[0]) * dt)
+            # Pure integrated gyro rate from test start (accumulates drift when Gyro Drift is injected)
+            self.gyro_rel_deg = wrap_angle_180(self.gyro_rel_deg + float(g_cal[0]) * dt)
             r_acc, _ = accel_to_tilt_deg(sample.ax, sample.ay, sample.az)
-            accel_val = r_acc - self.calibration.accel_roll_offset_deg
+            self.last_accel_deg = wrap_angle_180(r_acc - self.calibration.accel_roll_offset_deg)
         elif self.axis == "pitch":
-            self.gyro_rel_deg = sample.pitch_deg if sample.has_attitude else (self.gyro_rel_deg + float(g_cal[1]) * dt)
+            self.gyro_rel_deg = max(-90.0, min(90.0, self.gyro_rel_deg + float(g_cal[1]) * dt))
             _, p_acc = accel_to_tilt_deg(sample.ax, sample.ay, sample.az)
-            accel_val = p_acc - self.calibration.accel_pitch_offset_deg
+            self.last_accel_deg = max(-90.0, min(90.0, p_acc - self.calibration.accel_pitch_offset_deg))
         else:
-            # Yaw is strictly relative to test start
-            if sample.has_attitude:
-                self.gyro_rel_deg = wrap_angle_180(sample.yaw_deg - self.start_yaw_deg)
-            else:
-                self.gyro_rel_deg = wrap_angle_180(self.gyro_rel_deg + float(g_cal[2]) * dt)
-            accel_val = self.gyro_rel_deg  # Accel cannot measure absolute yaw; evaluated on stability below
+            # Yaw is strictly relative to test start from gyro; 3-axis accel cannot observe absolute Yaw
+            self.gyro_rel_deg = wrap_angle_180(self.gyro_rel_deg + float(g_cal[2]) * dt)
+            self.last_accel_deg = None
 
         g_err = abs(self.gyro_rel_deg - self.target_deg)
-        if not self.gyro_passed:
-            if g_err <= self.tolerance_deg:
-                self.gyro_hold_elapsed_s += dt
-                if self.gyro_hold_elapsed_s >= self.hold_seconds:
-                    self.gyro_passed = True
-            else:
-                self.gyro_hold_elapsed_s = 0.0
-
-        if self.axis in ("roll", "pitch"):
-            a_err = abs(accel_val - self.target_deg)
-            if not self.accel_passed:
-                if a_err <= self.tolerance_deg:
-                    self.accel_hold_elapsed_s += dt
-                    if self.accel_hold_elapsed_s >= self.hold_seconds:
-                        self.accel_passed = True
-                else:
-                    self.accel_hold_elapsed_s = 0.0
+        if g_err <= self.tolerance_deg:
+            self.gyro_hold_elapsed_s += dt
+            if self.gyro_hold_elapsed_s >= self.hold_seconds:
+                self.gyro_passed = True
         else:
-            # For yaw, accel tracks level stability & non-frozen status during gyro hold
+            self.gyro_hold_elapsed_s = 0.0
+
+        if self.axis in ("roll", "pitch") and self.last_accel_deg is not None:
+            a_err = abs(self.last_accel_deg - self.target_deg)
+            if a_err <= self.tolerance_deg:
+                self.accel_hold_elapsed_s += dt
+                if self.accel_hold_elapsed_s >= self.hold_seconds:
+                    self.accel_passed = True
+            else:
+                self.accel_hold_elapsed_s = 0.0
+        else:
+            # For yaw, accel tracks level gravity stability only (never copies yaw angle)
             a_mag = math.sqrt(sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az)
             if abs(a_mag - GRAVITY) <= float(self.config["live_test"]["still_gravity_error_max_mps2"]) * 1.5:
                 self.accel_hold_elapsed_s += dt
@@ -405,14 +411,31 @@ class AngleHoldTracker:
             if self.gyro_passed and self.accel_hold_elapsed_s >= self.hold_seconds * 0.8:
                 self.accel_passed = True
 
-        gyro_outcome, accel_outcome = self.evaluate_outcomes(in_progress=True)
+        # Lock verdict automatically once hold completes:
+        # - PASS immediately when held continuously within tolerance for hold_seconds
+        # - FAIL immediately at hold_seconds if currently outside tolerance (e.g. Gyro Drift)
+        # - Hard cap at hold_seconds + 2.0s if never stabilized
+        if self.gyro_passed:
+            self.completed = True
+        elif self.elapsed_s >= self.hold_seconds and g_err > self.tolerance_deg:
+            self.completed = True
+        elif self.elapsed_s >= self.hold_seconds + 2.0:
+            self.completed = True
+
+        return self._snapshot()
+
+    def _snapshot(self) -> dict[str, Any]:
+        gyro_outcome, accel_outcome = self.evaluate_outcomes(in_progress=not self.completed)
         return {
             "axis": self.axis,
             "target_deg": self.target_deg,
             "tolerance_deg": self.tolerance_deg,
             "hold_seconds": self.hold_seconds,
+            "elapsed_s": round(self.elapsed_s, 2),
+            "completed": self.completed,
             "gyro_measured_deg": round(self.gyro_rel_deg, 2),
-            "accel_measured_deg": round(accel_val, 2),
+            "accel_measured_deg": round(self.last_accel_deg, 2) if self.last_accel_deg is not None else None,
+            "accel_observable": self.axis != "yaw",
             "gyro_hold_s": round(self.gyro_hold_elapsed_s, 2),
             "accel_hold_s": round(self.accel_hold_elapsed_s, 2),
             "gyro_passed": self.gyro_passed,
@@ -428,40 +451,43 @@ class AngleHoldTracker:
         g_frozen = len(self.samples) >= 8 and float(np.max(np.std(g_arr, axis=0))) < eps
         a_frozen = len(self.samples) >= 8 and float(np.max(np.std(a_arr, axis=0))) < eps
 
+        finished = (not in_progress) or self.completed
+
         if g_frozen:
             g_out = SensorCheckOutcome("gyro", "red", "frozen", "Gyroscope frozen during angle test.", self.gyro_rel_deg, self.target_deg, "deg")
         elif self.gyro_passed:
             g_out = SensorCheckOutcome("gyro", "green", "none", f"PASS: Held {self.axis} within {self.target_deg:+.1f} +/- {self.tolerance_deg:.1f} deg for {self.hold_seconds:.1f}s.", self.gyro_rel_deg, self.target_deg, "deg")
-        elif not in_progress:
+        elif finished:
             if abs(self.gyro_rel_deg) < 2.0 and abs(self.target_deg) >= 5.0:
-                g_out = SensorCheckOutcome("gyro", "red", "no_response", f"No response toward {self.target_deg:+.1f} deg.", self.gyro_rel_deg, self.target_deg, "deg")
+                g_out = SensorCheckOutcome("gyro", "red", "no_response", f"FAIL: No response toward {self.target_deg:+.1f} deg.", self.gyro_rel_deg, self.target_deg, "deg")
             elif self.target_deg != 0 and (self.gyro_rel_deg * self.target_deg) < -abs(self.target_deg) * 0.3:
-                g_out = SensorCheckOutcome("gyro", "red", "wrong_direction", f"Moved opposite ({self.gyro_rel_deg:+.1f} deg vs {self.target_deg:+.1f} deg).", self.gyro_rel_deg, self.target_deg, "deg")
+                g_out = SensorCheckOutcome("gyro", "red", "wrong_direction", f"FAIL: Moved opposite ({self.gyro_rel_deg:+.1f} deg vs {self.target_deg:+.1f} deg).", self.gyro_rel_deg, self.target_deg, "deg")
             else:
-                g_out = SensorCheckOutcome("gyro", "grey", "unclear", f"Did not hold within +/-{self.tolerance_deg:.1f} deg for {self.hold_seconds:.1f}s (current {self.gyro_rel_deg:+.1f} deg); retry.", self.gyro_rel_deg, self.target_deg, "deg")
+                g_out = SensorCheckOutcome("gyro", "red", "drift", f"FAIL: Outside +/-{self.tolerance_deg:.1f} deg tolerance after {self.hold_seconds:.1f}s (measured {self.gyro_rel_deg:+.1f} deg).", self.gyro_rel_deg, self.target_deg, "deg")
         else:
-            g_out = SensorCheckOutcome("gyro", "grey", "unclear", f"Hold {self.axis} at {self.target_deg:+.1f} +/- {self.tolerance_deg:.1f} deg ({self.gyro_hold_elapsed_s:.1f}/{self.hold_seconds:.1f}s).", self.gyro_rel_deg, self.target_deg, "deg")
+            g_out = SensorCheckOutcome("gyro", "grey", "unclear", f"INCOMPLETE: Hold {self.axis} at {self.target_deg:+.1f} +/- {self.tolerance_deg:.1f} deg ({self.elapsed_s:.1f}/{self.hold_seconds:.1f}s).", self.gyro_rel_deg, self.target_deg, "deg")
 
         if a_frozen:
             a_out = SensorCheckOutcome("accelerometer", "red", "frozen", "Accelerometer frozen during angle test.", 0.0, self.target_deg, "deg")
         elif self.axis == "yaw":
-            if self.accel_passed:
-                a_out = SensorCheckOutcome("accelerometer", "green", "none", "PASS: Gravity stability verified during yaw hold.", GRAVITY, GRAVITY, "m/s^2")
+            # 3-axis accelerometer cannot observe absolute Yaw around gravity
+            if finished:
+                a_out = SensorCheckOutcome("accelerometer", "grey", "none", "N/A (not observable on 3-axis accel)", 0.0, 0.0, "")
             else:
-                a_out = SensorCheckOutcome("accelerometer", "grey", "unclear", "Monitoring gravity stability during yaw test.", GRAVITY, GRAVITY, "m/s^2")
+                a_out = SensorCheckOutcome("accelerometer", "grey", "unclear", "N/A (not observable on 3-axis accel)", 0.0, 0.0, "")
         else:
             r_acc, p_acc = accel_to_tilt_deg(float(self.samples[-1].ax), float(self.samples[-1].ay), float(self.samples[-1].az))
-            a_meas = (r_acc - self.calibration.accel_roll_offset_deg) if self.axis == "roll" else (p_acc - self.calibration.accel_pitch_offset_deg)
+            a_meas = self.last_accel_deg if self.last_accel_deg is not None else ((r_acc - self.calibration.accel_roll_offset_deg) if self.axis == "roll" else (p_acc - self.calibration.accel_pitch_offset_deg))
             if self.accel_passed:
                 a_out = SensorCheckOutcome("accelerometer", "green", "none", f"PASS: Accel tilt held within {self.target_deg:+.1f} +/- {self.tolerance_deg:.1f} deg for {self.hold_seconds:.1f}s.", a_meas, self.target_deg, "deg")
-            elif not in_progress:
+            elif finished:
                 if abs(a_meas) < 2.0 and abs(self.target_deg) >= 5.0:
-                    a_out = SensorCheckOutcome("accelerometer", "red", "no_response", f"Accelerometer showed no tilt toward {self.target_deg:+.1f} deg.", a_meas, self.target_deg, "deg")
+                    a_out = SensorCheckOutcome("accelerometer", "red", "no_response", f"FAIL: Accelerometer showed no tilt toward {self.target_deg:+.1f} deg.", a_meas, self.target_deg, "deg")
                 elif self.target_deg != 0 and (a_meas * self.target_deg) < -abs(self.target_deg) * 0.3:
-                    a_out = SensorCheckOutcome("accelerometer", "red", "wrong_direction", f"Accelerometer tilt opposite ({a_meas:+.1f} vs {self.target_deg:+.1f} deg).", a_meas, self.target_deg, "deg")
+                    a_out = SensorCheckOutcome("accelerometer", "red", "wrong_direction", f"FAIL: Accelerometer tilt opposite ({a_meas:+.1f} vs {self.target_deg:+.1f} deg).", a_meas, self.target_deg, "deg")
                 else:
-                    a_out = SensorCheckOutcome("accelerometer", "grey", "unclear", f"Accel tilt did not hold {self.hold_seconds:.1f}s (current {a_meas:+.1f} deg); retry.", a_meas, self.target_deg, "deg")
+                    a_out = SensorCheckOutcome("accelerometer", "red", "drift", f"FAIL: Accel tilt outside +/-{self.tolerance_deg:.1f} deg after {self.hold_seconds:.1f}s (measured {a_meas:+.1f} deg).", a_meas, self.target_deg, "deg")
             else:
-                a_out = SensorCheckOutcome("accelerometer", "grey", "unclear", f"Accel hold {self.accel_hold_elapsed_s:.1f}/{self.hold_seconds:.1f}s ({a_meas:+.1f} deg).", a_meas, self.target_deg, "deg")
+                a_out = SensorCheckOutcome("accelerometer", "grey", "unclear", f"INCOMPLETE: Accel hold {self.elapsed_s:.1f}/{self.hold_seconds:.1f}s ({a_meas:+.1f} deg).", a_meas, self.target_deg, "deg")
 
         return g_out, a_out

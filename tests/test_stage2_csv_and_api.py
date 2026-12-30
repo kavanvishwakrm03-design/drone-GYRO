@@ -32,7 +32,7 @@ def test_fastapi_csv_and_setup_and_pdf_endpoints() -> None:
 
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "Drone GyroCheck AI" in r_home.text
+    assert "True Axis" in r_home.text
 
     # Invalid setup rejected
     r_bad = client.post("/api/setup", json={"drone_name": "Quad", "firmware": "px4", "board": "stm32", "connection": "wifi"})

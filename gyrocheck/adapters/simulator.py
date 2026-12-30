@@ -164,6 +164,22 @@ class SimulatorAdapter(IMUAdapter):
     def _wrap_angle(deg: float) -> float:
         return ((deg + 180.0) % 360.0) - 180.0
 
+    @classmethod
+    def _fold_pitch_90(cls, deg: float) -> float:
+        w = cls._wrap_angle(deg)
+        if w > 90.0:
+            return 180.0 - w
+        if w < -90.0:
+            return -180.0 - w
+        return w
+
+    def reset_orientation(self) -> None:
+        """Zero simulator orientation and accumulated drift after calibration."""
+        self._roll_deg = 0.0
+        self._pitch_deg = 0.0
+        self._yaw_deg = 0.0
+        self._drift_accum_deg[:] = 0.0
+
     def read_sample(self) -> CanonicalIMUSample | None:
         if not self._connected or self._fault_mode == "disconnect":
             return None
@@ -229,15 +245,19 @@ class SimulatorAdapter(IMUAdapter):
             accel_sigma = 2.8
 
         if self._fault_mode == "drift":
-            # Inject 3.5 deg/s persistent gyro bias drift & attitude wander
+            # Inject persistent gyro bias drift & normalized attitude wander
             bias = np.array([2.2, -1.8, 3.8])
             self._drift_accum_deg += bias * dt
             gx += bias[0]
             gy += bias[1]
             gz += bias[2]
-            r_out += float(self._drift_accum_deg[0])
-            p_out += float(self._drift_accum_deg[1])
+            r_out = self._wrap_angle(r_out + float(self._drift_accum_deg[0]))
+            p_out = self._fold_pitch_90(p_out + float(self._drift_accum_deg[1]))
             y_out = self._wrap_angle(y_out + float(self._drift_accum_deg[2]))
+        else:
+            r_out = self._wrap_angle(r_out)
+            p_out = self._fold_pitch_90(p_out)
+            y_out = self._wrap_angle(y_out)
 
         sample = CanonicalIMUSample(
             time_s=t_rel,

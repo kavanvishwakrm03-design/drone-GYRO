@@ -251,11 +251,14 @@ def test_js_webserial_msp_mavlink_esp32_and_live_engine() -> None:
     let snap = null;
     for (let k = 1; k <= 120; k++) {{
       const rel = k <= 5 ? k * 6 : 30;
+      const gzRate = k <= 5 ? 300 : 0;
       const absYaw = ((160 + rel + 180) % 360) - 180;
-      snap = tracker.update({{ time_s: k * 0.02, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: -9.80665, roll_deg: 0, pitch_deg: 0, yaw_deg: absYaw, has_attitude: true }});
+      snap = tracker.update({{ time_s: k * 0.02, gx: 0, gy: 0, gz: gzRate, ax: 0, ay: 0, az: -9.80665, roll_deg: 0, pitch_deg: 0, yaw_deg: absYaw, has_attitude: true }});
     }}
     assert.strictEqual(snap.gyro_passed, true);
-    assert.strictEqual(snap.accel_passed, true);
+    assert.strictEqual(snap.completed, true);
+    assert.strictEqual(snap.accel_observable, false);
+    assert.strictEqual(snap.accel_measured_deg, null);
     console.log("JS_VERIFICATION_OK");
     """
 

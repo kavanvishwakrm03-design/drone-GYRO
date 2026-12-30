@@ -317,6 +317,8 @@ class LiveSessionSummary:
     arm_state: str = "unknown"
     safety_status: str = "red"
     sample_mode: bool = False
+    injected_fault: str = "None"
+    mismatch_enabled: bool = False
     calibrated: bool = False
     calibration_gyro: SensorCheckOutcome | None = None
     calibration_accel: SensorCheckOutcome | None = None

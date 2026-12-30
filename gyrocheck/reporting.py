@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
 import threading
 from typing import Any
@@ -93,13 +94,102 @@ def _decode_data_url_png(data_url: str | None) -> bytes | None:
         return None
 
 
+def _wrap_180(deg: float) -> float:
+    return ((deg + 180.0) % 360.0) - 180.0
+
+
+def _fold_pitch_90(deg: float) -> float:
+    """Wrap/fold pitch smoothly into [-90, +90] deg without runaway values."""
+    w = _wrap_180(deg)
+    if w > 90.0:
+        return 180.0 - w
+    if w < -90.0:
+        return -180.0 - w
+    return w
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    """Read PNG width & height directly from IHDR chunk (zero external dependencies)."""
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and png_bytes[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", png_bytes[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    return 1600, 900
+
+
+class _TrueAxisPDF(FPDF):
+    """FPDF subclass with dedicated bottom disclaimer footer that never collides with body flow."""
+
+    def footer(self) -> None:
+        self.set_y(-14)
+        self.set_draw_color(218, 218, 214)
+        self.line(12, self.get_y() - 1, 198, self.get_y() - 1)
+        self.set_font("Helvetica", "I", 7.0)
+        self.set_text_color(92, 95, 102)
+        self.set_x(12)
+        self.multi_cell(
+            186,
+            3.2,
+            _safe_pdf_text(DISCLAIMER_TEXT),
+            align="C",
+        )
+
+
+def _ensure_space(pdf: FPDF, needed_mm: float) -> None:
+    """Add a new page before drawing if remaining vertical space above footer margin is insufficient."""
+    remaining = pdf.h - pdf.b_margin - pdf.get_y()
+    if remaining < needed_mm:
+        pdf.add_page()
+        pdf.set_xy(12, pdf.t_margin)
+
+
+def _write_wrapped_flow(
+    pdf: FPDF,
+    text: str,
+    *,
+    width_mm: float = 186.0,
+    line_h: float = 4.4,
+    x_mm: float = 12.0,
+    after_pad: float = 0.6,
+) -> None:
+    """Measure wrapped line height, break page if needed, then draw text advancing y cleanly."""
+    safe = _safe_pdf_text(text)
+    lines = pdf.multi_cell(width_mm, line_h, safe, dry_run=True, output="LINES")
+    needed = max(1, len(lines)) * line_h + after_pad
+    _ensure_space(pdf, needed)
+    pdf.set_x(x_mm)
+    pdf.multi_cell(width_mm, line_h, safe)
+    pdf.set_x(12.0)
+    if after_pad > 0:
+        pdf.ln(after_pad)
+
+
+def _draw_checkbox_item(pdf: FPDF, text: str, *, line_h: float = 4.3, after_pad: float = 0.9) -> None:
+    """Draw a crisp vector checkbox square alongside wrapped recommendation text with page-break safety."""
+    safe = _safe_pdf_text(text)
+    text_x = 17.5
+    text_w = 180.5
+    lines = pdf.multi_cell(text_w, line_h, safe, dry_run=True, output="LINES")
+    needed = max(1, len(lines)) * line_h + after_pad
+    _ensure_space(pdf, needed)
+    y_start = pdf.get_y()
+    pdf.set_draw_color(23, 24, 26)
+    pdf.set_line_width(0.28)
+    pdf.rect(12.5, y_start + 0.75, 2.8, 2.8)
+    pdf.set_xy(text_x, y_start)
+    pdf.multi_cell(text_w, line_h, safe)
+    pdf.set_x(12.0)
+    if after_pad > 0:
+        pdf.ln(after_pad)
+
+
 def _render_live_trace_chart(samples: list[dict[str, Any]]) -> bytes | None:
     if not samples or len(samples) < 5:
         return None
     t_arr = [float(s["time_s"]) for s in samples]
-    r_arr = [float(s["roll_deg"]) for s in samples]
-    p_arr = [float(s["pitch_deg"]) for s in samples]
-    y_arr = [float(s["yaw_deg"]) for s in samples]
+    r_arr = [_wrap_180(float(s["roll_deg"])) for s in samples]
+    p_arr = [_fold_pitch_90(float(s["pitch_deg"])) for s in samples]
+    y_arr = [_wrap_180(float(s["yaw_deg"])) for s in samples]
     gx_arr = [float(s["gx"]) for s in samples]
     gy_arr = [float(s["gy"]) for s in samples]
     gz_arr = [float(s["gz"]) for s in samples]
@@ -273,26 +363,36 @@ def build_report_filename(drone_name: str, report_kind: str = "diagnostic") -> s
     return f"GyroCheck_{slug}_{report_kind}_{date_str}.pdf"
 
 
-def _section_heading(pdf: FPDF, title: str) -> None:
+def _section_heading(pdf: FPDF, title: str, min_content_mm: float = 14.0) -> None:
+    _ensure_space(pdf, 10.5 + min_content_mm)
     pdf.ln(2.5)
+    pdf.set_x(12.0)
     pdf.set_fill_color(242, 242, 240)  # Day bg #F2F2F0
     pdf.set_draw_color(218, 218, 214)  # Day border #DADAD6
     pdf.set_text_color(23, 24, 26)     # Day text #17181A
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(186, 7, _safe_pdf_text(title), border="B", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_text_color(23, 24, 26)
-    pdf.ln(1)
+    pdf.set_x(12.0)
+    pdf.ln(1.2)
 
 
 def _embed_png_bytes(pdf: FPDF, png_bytes: bytes, caption: str | None = None, width_mm: float = 178) -> None:
+    px_w, px_h = _png_dimensions(png_bytes)
+    img_h_mm = width_mm * (px_h / max(1, px_w))
+    cap_h = 5.5 if caption else 0.0
+    _ensure_space(pdf, cap_h + img_h_mm + 4.0)
     if caption:
+        pdf.set_x(12.0)
         pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(0, 5, _safe_pdf_text(caption), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.cell(186, 5, _safe_pdf_text(caption), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    x_pos = 12.0 + (186.0 - width_mm) / 2.0
+    y_before = pdf.get_y()
     with tempfile.TemporaryDirectory() as tmp_dir:
         img_path = Path(tmp_dir) / "chart.png"
         img_path.write_bytes(png_bytes)
-        pdf.image(str(img_path), x=14, w=width_mm)
-    pdf.ln(2.5)
+        pdf.image(str(img_path), x=x_pos, y=y_before, w=width_mm, h=img_h_mm)
+    pdf.set_xy(12.0, y_before + img_h_mm + 2.8)
 
 
 def _build_unified_pdf(
@@ -333,9 +433,13 @@ def _build_unified_pdf(
     baudrate = str(summary.get("baudrate") or "auto")
     safety_status = str(summary.get("safety_status") or "Not tested")
     arm_state = str(summary.get("arm_state") or "Not tested")
+    injected_fault = str(summary.get("injected_fault") or "None").strip() or "None"
+    mismatch_flag = bool(summary.get("mismatch_enabled"))
+    mismatch_label = "On" if mismatch_flag else "Off"
 
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf = _TrueAxisPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_margins(12, 12, 12)
+    pdf.set_auto_page_break(auto=True, margin=19)
     pdf.add_page()
 
     # Header Banner (Titanium #17181A with #E8590C accent line)
@@ -384,24 +488,35 @@ def _build_unified_pdf(
         f"Company: {company_name}  |  Drone Name: {d_name}  |  Airframe Type: {drone_type_display}",
         f"Firmware: {firmware}  |  Board: {board}  |  Connection: {connection}  |  Baud Rate: {baudrate}",
         f"Controller Arm State: {arm_state}  |  Safety Confirmation Status: {safety_status}  |  Mode: {summary.get('safety_mode', 'READ-ONLY')}",
+        f"Injected Sensor Fault: {injected_fault}  |  Mismatch: {mismatch_label}",
     ]
     for line in detail_rows:
-        pdf.cell(0, 4.8, _safe_pdf_text(line), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, line, line_h=4.6, after_pad=0.3)
 
     # 2. STILL CALIBRATION & LIVE DATA
-    _section_heading(pdf, "2. Still Calibration & Live Data")
+    _section_heading(pdf, "2. Still Calibration & Live Data", min_content_mm=20.0)
     pdf.set_font("Helvetica", "", 9)
     cal_g = summary.get("calibration_gyro")
     cal_a = summary.get("calibration_accel")
     if cal_g:
-        pdf.multi_cell(186, 4.4, _safe_pdf_text(f"- Gyro Still Calibration [{cal_g.get('status', 'unknown').upper()}]: {cal_g.get('message', '')}"))
+        _write_wrapped_flow(
+            pdf,
+            f"- Gyro Still Calibration [{cal_g.get('status', 'unknown').upper()}]: {cal_g.get('message', '')}",
+            line_h=4.4,
+            after_pad=0.6,
+        )
     else:
-        pdf.cell(0, 4.8, "- Gyro Still Calibration: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "- Gyro Still Calibration: Not tested", line_h=4.6, after_pad=0.5)
 
     if cal_a:
-        pdf.multi_cell(186, 4.4, _safe_pdf_text(f"- Accel Level Calibration [{cal_a.get('status', 'unknown').upper()}]: {cal_a.get('message', '')}"))
+        _write_wrapped_flow(
+            pdf,
+            f"- Accel Level Calibration [{cal_a.get('status', 'unknown').upper()}]: {cal_a.get('message', '')}",
+            line_h=4.4,
+            after_pad=0.6,
+        )
     else:
-        pdf.cell(0, 4.8, "- Accel Level Calibration: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "- Accel Level Calibration: Not tested", line_h=4.6, after_pad=0.5)
 
     if samples and len(samples) >= 2:
         t0 = float(samples[0].get("time_s", 0.0))
@@ -410,79 +525,92 @@ def _build_unified_pdf(
         gx_rms = float(np.sqrt(np.mean([float(s.get("gx", 0.0)) ** 2 for s in samples])))
         gy_rms = float(np.sqrt(np.mean([float(s.get("gy", 0.0)) ** 2 for s in samples])))
         gz_rms = float(np.sqrt(np.mean([float(s.get("gz", 0.0)) ** 2 for s in samples])))
-        pdf.multi_cell(
-            186,
-            4.4,
-            _safe_pdf_text(
-                f"- Live Telemetry Stream: {len(samples)} samples ({max(0.0, t1 - t0):.2f} s) | "
-                f"Latest R/P/Y: ({float(last_s.get('roll_deg', 0.0)):.1f}, {float(last_s.get('pitch_deg', 0.0)):.1f}, {float(last_s.get('yaw_deg', 0.0)):.1f}) deg | "
-                f"Gyro RMS (gx,gy,gz): ({gx_rms:.2f}, {gy_rms:.2f}, {gz_rms:.2f}) deg/s"
-            ),
+        r_disp = _wrap_180(float(last_s.get("roll_deg", 0.0)))
+        p_disp = _fold_pitch_90(float(last_s.get("pitch_deg", 0.0)))
+        y_disp = _wrap_180(float(last_s.get("yaw_deg", 0.0)))
+        _write_wrapped_flow(
+            pdf,
+            f"- Live Telemetry Stream: {len(samples)} samples ({max(0.0, t1 - t0):.2f} s) | "
+            f"Latest R/P/Y: ({r_disp:.1f}, {p_disp:.1f}, {y_disp:.1f}) deg | "
+            f"Gyro RMS (gx,gy,gz): ({gx_rms:.2f}, {gy_rms:.2f}, {gz_rms:.2f}) deg/s",
+            line_h=4.4,
+            after_pad=0.8,
         )
     else:
-        pdf.cell(0, 4.8, "- Live Telemetry Data: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "- Live Telemetry Data: Not tested", line_h=4.6, after_pad=0.5)
 
     # 3. 3D AIRCRAFT VIEW IMAGE
-    _section_heading(pdf, "3. 3D Aircraft View")
     view_3d_bytes = _decode_data_url_png(drone_3d_png)
     if view_3d_bytes:
-        _embed_png_bytes(pdf, view_3d_bytes, caption=f"Captured 3D Orientation Snapshot ({drone_type_display})", width_mm=138)
+        px_w, px_h = _png_dimensions(view_3d_bytes)
+        est_img_h = 132.0 * (px_h / max(1, px_w))
+        _section_heading(pdf, "3. 3D Aircraft View", min_content_mm=est_img_h + 9.0)
+        _embed_png_bytes(pdf, view_3d_bytes, caption=f"Captured 3D Orientation Snapshot ({drone_type_display})", width_mm=132.0)
     else:
+        _section_heading(pdf, "3. 3D Aircraft View")
         pdf.set_font("Helvetica", "", 9)
-        pdf.cell(0, 5, "3D Aircraft View Image: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "3D Aircraft View Image: Not tested", line_h=4.8)
 
     # 4. GUIDED TILT RESULTS
-    _section_heading(pdf, "4. Guided Tilt Results")
-    pdf.set_font("Helvetica", "", 8.8)
+    _section_heading(pdf, "4. Guided Tilt Results", min_content_mm=18.0)
+    pdf.set_font("Helvetica", "", 8.6)
     tilts = summary.get("guided_tilt_results") or {}
     if not tilts:
-        pdf.cell(0, 5, "Guided Tilt Checks: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "Guided Tilt Checks: Not tested", line_h=4.8)
     for d_key, d_label in GUIDED_DIRECTIONS_ORDER:
         res = tilts.get(d_key)
         if res:
             if res.get("skipped") or res.get("verdict") == "Not tested":
-                pdf.cell(0, 4.5, _safe_pdf_text(f"* {d_label}: Not tested"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                _write_wrapped_flow(pdf, f"* {d_label}: Not tested", line_h=4.2, after_pad=0.4)
                 continue
             g_res = res.get("gyro", {})
             a_res = res.get("accelerometer", {})
-            g_st = g_res.get("status", "grey")
-            a_st = a_res.get("status", "grey")
+            g_st = str(g_res.get("status", "grey")).lower()
+            a_st = str(a_res.get("status", "grey")).lower()
             if g_st == "green" and a_st == "green":
                 step_verdict = "Pass"
             elif g_st == "red" or a_st == "red":
                 step_verdict = "Fail"
             else:
                 step_verdict = "Not tested"
-            pdf.multi_cell(
-                186,
-                4.2,
-                _safe_pdf_text(
-                    f"* {d_label} [{step_verdict}]: Gyro [{g_st.upper()}] {g_res.get('message', '')} | "
-                    f"Accel [{a_st.upper()}] {a_res.get('message', '')}"
-                ),
+            _write_wrapped_flow(
+                pdf,
+                f"* {d_label} [{step_verdict}]: Gyro [{g_st.upper()}] {g_res.get('message', '')} | "
+                f"Accel [{a_st.upper()}] {a_res.get('message', '')}",
+                line_h=4.1,
+                after_pad=0.6,
             )
         elif tilts:
-            pdf.cell(0, 4.5, _safe_pdf_text(f"* {d_label}: Not tested"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            _write_wrapped_flow(pdf, f"* {d_label}: Not tested", line_h=4.2, after_pad=0.4)
 
     # 5. ANGLE TEST
-    _section_heading(pdf, "5. Angle Hold Verification Test")
-    pdf.set_font("Helvetica", "", 8.8)
+    _section_heading(pdf, "5. Angle Hold Verification Test", min_content_mm=16.0)
+    pdf.set_font("Helvetica", "", 8.6)
     angles = summary.get("angle_test_results") or []
     if angles:
         for item in angles:
             g_o = item.get("gyro_outcome", {})
             a_o = item.get("accel_outcome", {})
-            pdf.multi_cell(
-                186,
-                4.2,
-                _safe_pdf_text(
-                    f"* {str(item.get('axis', '')).upper()} target {item.get('target_deg')} +/- {item.get('tolerance_deg')} deg: "
-                    f"Gyro [{g_o.get('status', 'grey').upper()}] ({item.get('gyro_measured_deg')} deg) | "
-                    f"Accel [{a_o.get('status', 'grey').upper()}] ({item.get('accel_measured_deg')} deg)"
-                ),
+            axis_name = str(item.get("axis", "")).upper()
+            g_st = str(g_o.get("status", "grey")).upper()
+            a_st = str(a_o.get("status", "grey")).upper()
+            g_val = item.get("gyro_measured_deg")
+            g_txt = f"{g_val} deg" if g_val is not None else "N/A"
+            if axis_name == "YAW" or item.get("accel_measured_deg") is None:
+                a_txt = "N/A (not observable on 3-axis accel)"
+            else:
+                a_txt = f"{item.get('accel_measured_deg')} deg"
+            cap_ts = str(item.get("captured_at") or "").strip()
+            ts_part = f" | Captured: {cap_ts}" if cap_ts else ""
+            _write_wrapped_flow(
+                pdf,
+                f"* {axis_name} target {item.get('target_deg')} +/- {item.get('tolerance_deg')} deg: "
+                f"Gyro [{g_st}] ({g_txt}) | Accel [{a_st}] ({a_txt}){ts_part}",
+                line_h=4.2,
+                after_pad=0.6,
             )
     else:
-        pdf.cell(0, 5, "Angle Hold Verification Test: Not tested", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        _write_wrapped_flow(pdf, "Angle Hold Verification Test: Not tested", line_h=4.8)
 
     # 6. EVERY CHART AS AN IMAGE
     pdf.add_page()
@@ -618,14 +746,9 @@ def _build_unified_pdf(
     if "red" in live_statuses:
         checks.append("Inspect flight-controller board alignment, IMU orientation axes, and sensor power rails, then re-run failed Live checks.")
     if not checks:
-        checks.append("Complete still calibration, all 6 guided tilts, angle hold test, and a hover CSV log before flight.")
+        checks.append("Complete still calibration, Hover + all 6 guided tilts, angle hold test, and a hover CSV log before flight.")
     for chk in checks:
-        pdf.multi_cell(186, 4.3, _safe_pdf_text(f"[ ] {chk}"))
-
-    pdf.ln(3)
-    pdf.set_font("Helvetica", "I", 7.8)
-    pdf.set_text_color(107, 114, 128)
-    pdf.multi_cell(186, 3.8, _safe_pdf_text(DISCLAIMER_TEXT), align="C")
+        _draw_checkbox_item(pdf, chk, line_h=4.3, after_pad=1.0)
 
     return bytes(pdf.output())
 

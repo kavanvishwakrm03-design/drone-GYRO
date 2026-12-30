@@ -146,20 +146,97 @@ def test_angle_hold_test_relative_yaw_and_two_second_hold() -> None:
         t = step * 0.02
         # Reach +45 deg relative (150 + 45 = 195 -> wrapped -165 deg) within 0.2s, hold for 2.4s
         rel = 45.0 if t >= 0.2 else 45.0 * (t / 0.2)
+        gz_rate = (45.0 / 0.2) if t <= 0.2 else 0.05
         abs_yaw = ((150.0 + rel + 180.0) % 360.0) - 180.0
         s = CanonicalIMUSample(
-            t, 0.05 * math.sin(step), 0.05 * math.cos(step), 0.1,
+            t, 0.05 * math.sin(step), 0.05 * math.cos(step), gz_rate,
             0.01, -0.01, -9.80665, 0.0, 0.0, abs_yaw,
         )
         last_status = tracker.update(s)
 
     assert last_status is not None
     assert last_status["gyro_passed"] is True
-    assert last_status["accel_passed"] is True
-    assert abs(last_status["gyro_measured_deg"] - 45.0) < 0.5
+    assert last_status["accel_observable"] is False
+    assert last_status["accel_measured_deg"] is None
+    assert abs(last_status["gyro_measured_deg"] - 45.0) < 0.8
     g_out, a_out = tracker.evaluate_outcomes(in_progress=False)
     assert g_out.status == "green"
-    assert a_out.status == "green"
+    assert "N/A" in a_out.message
+
+
+def test_tc04_gyro_drift_bugs_regression() -> None:
+    """Regression covering TC-04 bugs: normalized Euler angles, RED/FAIL Angle Hold, Yaw N/A, fault/mismatch PDF."""
+    from gyrocheck.reporting import generate_live_pdf_report
+
+    cfg = load_config()
+    sim = SimulatorAdapter(selected_firmware="ardupilot")
+    assert sim.connect().connected is True
+    sim.set_fault("drift")
+    for _ in range(1200):
+        s = sim.read_sample()
+        assert s is not None
+        assert -180.0 <= s.roll_deg <= 180.0
+        assert -90.0 <= s.pitch_deg <= 90.0
+        assert -180.0 <= s.yaw_deg <= 180.0
+
+    # Calibration reset zeros orientation
+    sim.reset_orientation()
+    sim.set_fault("none")
+    s0 = sim.read_sample()
+    assert s0 is not None and abs(s0.roll_deg) < 1.0 and abs(s0.pitch_deg) < 1.0 and abs(s0.yaw_deg) < 1.0
+
+    # Angle Hold under Gyro Drift locks RED/FAIL after 2.0s (never GREY) with Accel N/A on Yaw
+    cal = CalibrationState(calibrated=True)
+    start = CanonicalIMUSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -9.80665, 0.0, 0.0, 0.0)
+    tracker = AngleHoldTracker("yaw", target_deg=0.0, tolerance_deg=3.0, hold_seconds=2.0, calibration=cal, start_sample=start, config=cfg)
+    snap = None
+    for k in range(1, 110):
+        snap = tracker.update(
+            CanonicalIMUSample(
+                k * 0.02, 0.02 * math.sin(k), 0.02 * math.cos(k), 35.0 + 0.1 * math.sin(k),
+                0.02 * math.sin(k), 0.02 * math.cos(k), -9.80665 + 0.01 * math.sin(k),
+                0.0, 0.0, 0.0,
+            )
+        )
+    assert snap is not None
+    assert snap["completed"] is True
+    assert snap["gyro_outcome"]["status"] == "red"
+    assert snap["accel_measured_deg"] is None
+    assert "N/A" in snap["accel_outcome"]["message"]
+
+    # PDF generation with all 7 guided steps + fault/mismatch metadata succeeds cleanly
+    summary = {
+        "drone_name": "test-drift-04",
+        "firmware": "simulator",
+        "board": "stm32_f4",
+        "connection": "simulator",
+        "injected_fault": "Gyro Drift",
+        "mismatch_enabled": False,
+        "calibration_gyro": {"status": "green", "message": "Still gyro calibration passed."},
+        "calibration_accel": {"status": "green", "message": "Level accel calibration passed."},
+        "guided_tilt_results": {
+            k: {
+                "gyro": {"status": "green", "message": f"{k} gyro ok"},
+                "accelerometer": {"status": "green", "message": f"{k} accel ok"},
+            }
+            for k in ("hover", "front", "back", "left", "right", "cw", "ccw")
+        },
+        "angle_test_results": [
+            {
+                "axis": "yaw",
+                "target_deg": 0,
+                "tolerance_deg": 3,
+                "captured_at": "12:00:00",
+                "gyro_measured_deg": snap["gyro_measured_deg"],
+                "accel_measured_deg": None,
+                "gyro_outcome": snap["gyro_outcome"],
+                "accel_outcome": snap["accel_outcome"],
+            }
+        ],
+    }
+    pdf_bytes = generate_live_pdf_report(summary, samples=[s0.to_dict() for _ in range(10)])
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert len(pdf_bytes) > 2000
 
 
 def test_motorized_rig_stub_is_readonly_and_disarmed() -> None:
